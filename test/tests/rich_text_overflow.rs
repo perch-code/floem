@@ -50,3 +50,28 @@ fn rich_text_cut_short_with_an_ellipsis_stays_one_line() {
         "{height} is not one line of {line}"
     );
 }
+
+#[test]
+#[serial]
+fn multiline_rich_text_with_an_ellipsis_stays_one_line_even_when_wide() {
+    let attrs = || AttrsList::new(Attrs::new().font_size(14.0));
+    let measure = |text: &'static str| {
+        let root = TestRoot::new();
+        let view = rich_text(text.to_string(), attrs(), move || {
+            (text.to_string(), attrs())
+        })
+        .text_overflow(TextOverflow::NoWrap(NoWrapOverflow::Ellipsis))
+        .style(|s| s.width(400.0));
+        let id = view.view_id();
+        let boxed = Container::new(view).style(|s| s.size(500.0, 200.0).flex_col().items_start());
+        let mut harness = HeadlessHarness::new_with_size(root, boxed, 500.0, 200.0);
+        harness.rebuild();
+        id.get_layout().expect("laid out").size.height as f64
+    };
+    let one_line = measure("first line");
+    let multi = measure("first line\nsecond line\nthird line");
+    assert!(
+        (multi - one_line).abs() < 0.5,
+        "{multi} is not one line of {one_line}"
+    );
+}

@@ -321,8 +321,9 @@ impl Label {
                     let layout_data = self.layout_data.borrow();
                     if let Some(text_layout) = layout_data.get_effective_text_layout() {
                         let range = text_layout.selection_text_range(&selection);
-                        let selection_txt = self.label[range].into();
-                        let _ = Clipboard::set_contents(selection_txt);
+                        if let Some(selection_txt) = text_layout.text().get(range) {
+                            let _ = Clipboard::set_contents(selection_txt.into());
+                        }
                     }
                 }
                 true

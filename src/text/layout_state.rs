@@ -17,7 +17,22 @@ use super::{Alignment, Attrs, AttrsList, TextLayout, TextSelection, TextWrapMode
 enum AvailableLayoutKind {
     Aligned,
     Wrapped,
-    Ellipsis { byte_end: usize },
+    SingleLine { byte_end: usize },
+    Ellipsis { byte_end: usize, dots: bool },
+}
+
+const LINE_BREAKS: [char; 7] = [
+    '\n', '\r', '\u{000B}', '\u{000C}', '\u{0085}', '\u{2028}', '\u{2029}',
+];
+
+/// Byte offset of the first line break in `text`, and whether any non-whitespace
+/// content follows it.
+fn first_line_break(text: &str) -> Option<(usize, bool)> {
+    let end = text.find(LINE_BREAKS)?;
+    let has_more = text[end..]
+        .chars()
+        .any(|c| !LINE_BREAKS.contains(&c) && !c.is_whitespace());
+    Some((end, has_more))
 }
 
 /// Event fired when a text view's overflow state changes.
@@ -159,11 +174,115 @@ impl TextLayoutState {
         self.ellipsis_width = None;
     }
 
-    fn ellipsis_text(base_text: &str, byte_end: usize) -> String {
-        if byte_end == 0 {
-            String::new()
-        } else {
-            format!("{}...", &base_text[..byte_end])
+    fn ellipsis_text(base_text: &str, byte_end: usize, dots: bool) -> String {
+        match (byte_end, dots) {
+            (0, false) => String::new(),
+            (0, true) => "...".to_string(),
+            (_, false) => base_text[..byte_end].to_string(),
+            (_, true) => format!("{}...", &base_text[..byte_end]),
+        }
+    }
+
+    fn hit_test_byte_end(text_layout: &TextLayout, x: f32) -> usize {
+        text_layout
+            .hit_test(Point::new(x as f64, 0.0))
+            .map(|cursor| {
+                text_layout
+                    .selection_text_range(&text_layout.collapsed_selection(cursor))
+                    .start
+            })
+            .unwrap_or(0)
+    }
+
+    /// Resolves how `TextOverflow::NoWrap(NoWrapOverflow::Ellipsis)` lays out at
+    /// `width_constraint`: `None` when the base layout already fits on one line,
+    /// otherwise the derived single-line layout kind and whether text is hidden.
+    fn ellipsis_plan(
+        &mut self,
+        width_constraint: Option<f32>,
+    ) -> Option<(AvailableLayoutKind, bool)> {
+        let line_break = first_line_break(self.text_layout.as_ref()?.text());
+        match line_break {
+            None => {
+                let available_width = width_constraint?;
+                let natural_width = self.text_layout.as_ref()?.size().width as f32;
+                if natural_width <= available_width {
+                    return None;
+                }
+                let dots_width = self.dots_width();
+                self.ellipsis_width = Some(dots_width);
+                let width_left = available_width - dots_width;
+                let byte_end = Self::hit_test_byte_end(self.text_layout.as_ref()?, width_left);
+                Some((
+                    AvailableLayoutKind::Ellipsis {
+                        byte_end,
+                        dots: byte_end > 0,
+                    },
+                    true,
+                ))
+            }
+            Some((line_end, true)) => {
+                let Some(available_width) = width_constraint else {
+                    return Some((
+                        AvailableLayoutKind::Ellipsis {
+                            byte_end: line_end,
+                            dots: true,
+                        },
+                        true,
+                    ));
+                };
+                let dots_width = self.dots_width();
+                self.ellipsis_width = Some(dots_width);
+                let width_left = available_width - dots_width;
+                if width_left < 0.0 {
+                    return Some((
+                        AvailableLayoutKind::Ellipsis {
+                            byte_end: 0,
+                            dots: false,
+                        },
+                        true,
+                    ));
+                }
+                let byte_end =
+                    Self::hit_test_byte_end(self.text_layout.as_ref()?, width_left).min(line_end);
+                Some((
+                    AvailableLayoutKind::Ellipsis {
+                        byte_end,
+                        dots: true,
+                    },
+                    true,
+                ))
+            }
+            Some((line_end, false)) => {
+                let Some(available_width) = width_constraint else {
+                    return Some((
+                        AvailableLayoutKind::SingleLine { byte_end: line_end },
+                        false,
+                    ));
+                };
+                let first_line_width = self
+                    .build_layout(&self.text_layout.as_ref()?.text()[..line_end])
+                    .size()
+                    .width as f32;
+                if first_line_width <= available_width {
+                    return Some((
+                        AvailableLayoutKind::SingleLine { byte_end: line_end },
+                        false,
+                    ));
+                }
+                let dots_width = self.dots_width();
+                self.ellipsis_width = Some(dots_width);
+                let width_left = available_width - dots_width;
+                let byte_end =
+                    Self::hit_test_byte_end(self.text_layout.as_ref()?, width_left).min(line_end);
+                Some((
+                    AvailableLayoutKind::Ellipsis {
+                        byte_end,
+                        dots: byte_end > 0,
+                    },
+                    true,
+                ))
+            }
         }
     }
 
@@ -269,38 +388,38 @@ impl TextLayoutState {
         width_constraint: Option<f32>,
         text_overflow: TextOverflow,
     ) -> peniko::kurbo::Size {
-        let dots_width = match text_overflow {
-            TextOverflow::NoWrap(NoWrapOverflow::Ellipsis)
-                if width_constraint.is_some() && self.text_layout.is_some() =>
-            {
-                let width = self.dots_width();
-                self.ellipsis_width = Some(width);
-                width
-            }
-            _ => 0.0,
-        };
-        let Some(text_layout) = self.text_layout.as_ref() else {
+        if self.text_layout.is_none() {
             return peniko::kurbo::Size::new(0.0, 14.0);
-        };
+        }
 
+        if matches!(
+            text_overflow,
+            TextOverflow::NoWrap(NoWrapOverflow::Ellipsis)
+        ) {
+            return match self.ellipsis_plan(width_constraint) {
+                None => self.text_layout.as_ref().unwrap().size(),
+                Some((AvailableLayoutKind::SingleLine { byte_end }, _)) => {
+                    let text = self.text_layout.as_ref().unwrap().text()[..byte_end].to_string();
+                    self.build_layout(&text).size()
+                }
+                Some((AvailableLayoutKind::Ellipsis { byte_end, dots }, _)) => {
+                    let text = Self::ellipsis_text(
+                        self.text_layout.as_ref().unwrap().text(),
+                        byte_end,
+                        dots,
+                    );
+                    self.build_layout(&text).size()
+                }
+                _ => unreachable!(),
+            };
+        }
+
+        let text_layout = self.text_layout.as_ref().unwrap();
         let Some(available_width) = width_constraint else {
             return text_layout.size();
         };
 
         match text_overflow {
-            TextOverflow::NoWrap(NoWrapOverflow::Ellipsis) => {
-                let width_left = available_width - dots_width;
-                let byte_end = text_layout
-                    .hit_test(Point::new(width_left as f64, 0.0))
-                    .map(|cursor| {
-                        text_layout
-                            .selection_text_range(&text_layout.collapsed_selection(cursor))
-                            .start
-                    })
-                    .unwrap_or(0);
-                self.build_layout(&Self::ellipsis_text(text_layout.text(), byte_end))
-                    .size()
-            }
             TextOverflow::Wrap { .. } => {
                 let mut layout = text_layout.clone();
                 layout.set_size(available_width, f32::MAX);
@@ -315,69 +434,104 @@ impl TextLayoutState {
     /// This updates the cached derived layout used for painting and emits a
     /// [`TextOverflowChanged`] event when the overflowing state changes.
     pub fn finalize_for_width(&mut self, final_width: f32) {
-        let Some(text_layout) = self.text_layout.as_ref() else {
+        if self.text_layout.is_none() {
             return;
-        };
+        }
 
-        let natural_width = text_layout.size().width as f32;
-        let overflows = natural_width > final_width;
-        let overflow_changed = self.last_overflow_state != Some(overflows);
-        self.last_overflow_state = Some(overflows);
-
-        if !overflows {
-            if self.text_align.is_some() {
-                let needs_rebuild = self.available_width != Some(final_width)
-                    || self.available_text_layout.is_none()
-                    || self.available_layout_kind != Some(AvailableLayoutKind::Aligned);
-                if needs_rebuild {
-                    let mut layout = text_layout.clone();
-                    layout.set_size(final_width, f32::MAX);
-                    self.available_text_layout = Some(layout);
-                    self.available_layout_kind = Some(AvailableLayoutKind::Aligned);
-                    self.available_width = Some(final_width);
-                }
-            } else {
-                self.clear_overflow_state();
-            }
-        } else {
-            if self.available_width == Some(final_width) {
-                return;
-            }
-
-            match self.text_overflow {
-                TextOverflow::NoWrap(NoWrapOverflow::Ellipsis) => {
-                    let dots_width = self.dots_width();
-                    self.ellipsis_width = Some(dots_width);
-                    let width_left = final_width - dots_width;
-                    let byte_end = text_layout
-                        .hit_test(Point::new(width_left as f64, 0.0))
-                        .map(|cursor| {
-                            text_layout
-                                .selection_text_range(&text_layout.collapsed_selection(cursor))
-                                .start
-                        })
-                        .unwrap_or(0);
-                    let next_kind = AvailableLayoutKind::Ellipsis { byte_end };
-                    if self.available_layout_kind != Some(next_kind) {
-                        let new_text = Self::ellipsis_text(text_layout.text(), byte_end);
-                        let layout = self.build_layout(&new_text);
-                        self.available_text_layout = Some(layout);
-                        self.available_layout_kind = Some(next_kind);
+        let overflows = if matches!(
+            self.text_overflow,
+            TextOverflow::NoWrap(NoWrapOverflow::Ellipsis)
+        ) {
+            let plan = self.ellipsis_plan(Some(final_width));
+            let overflows = plan.is_some_and(|(_, overflows)| overflows);
+            match plan {
+                None => {
+                    if self.text_align.is_some() {
+                        let needs_rebuild = self.available_width != Some(final_width)
+                            || self.available_text_layout.is_none()
+                            || self.available_layout_kind != Some(AvailableLayoutKind::Aligned);
+                        if needs_rebuild {
+                            let mut layout = self.text_layout.as_ref().unwrap().clone();
+                            layout.set_size(final_width, f32::MAX);
+                            self.available_text_layout = Some(layout);
+                            self.available_layout_kind = Some(AvailableLayoutKind::Aligned);
+                            self.available_width = Some(final_width);
+                        }
+                    } else {
+                        self.clear_overflow_state();
                     }
-                    self.available_width = Some(final_width);
                 }
-                TextOverflow::Wrap { .. } => {
-                    let mut layout = text_layout.clone();
-                    layout.set_size(final_width, f32::MAX);
-                    self.available_text_layout = Some(layout);
-                    self.available_layout_kind = Some(AvailableLayoutKind::Wrapped);
-                    self.available_width = Some(final_width);
+                Some((next_kind, _)) => {
+                    if self.available_width != Some(final_width) {
+                        let needs_rebuild = self.available_layout_kind != Some(next_kind)
+                            || self.available_text_layout.is_none()
+                            || self.text_align.is_some();
+                        if needs_rebuild {
+                            let new_text = match next_kind {
+                                AvailableLayoutKind::SingleLine { byte_end } => {
+                                    self.text_layout.as_ref().unwrap().text()[..byte_end]
+                                        .to_string()
+                                }
+                                AvailableLayoutKind::Ellipsis { byte_end, dots } => {
+                                    Self::ellipsis_text(
+                                        self.text_layout.as_ref().unwrap().text(),
+                                        byte_end,
+                                        dots,
+                                    )
+                                }
+                                _ => unreachable!(),
+                            };
+                            let mut layout = self.build_layout(&new_text);
+                            if self.text_align.is_some() {
+                                layout.set_size(final_width, f32::MAX);
+                            }
+                            self.available_text_layout = Some(layout);
+                            self.available_layout_kind = Some(next_kind);
+                        }
+                        self.available_width = Some(final_width);
+                    }
                 }
-                _ => {
+            }
+            overflows
+        } else {
+            let text_layout = self.text_layout.as_ref().unwrap();
+            let natural_width = text_layout.size().width as f32;
+            let overflows = natural_width > final_width;
+
+            if !overflows {
+                if self.text_align.is_some() {
+                    let needs_rebuild = self.available_width != Some(final_width)
+                        || self.available_text_layout.is_none()
+                        || self.available_layout_kind != Some(AvailableLayoutKind::Aligned);
+                    if needs_rebuild {
+                        let mut layout = text_layout.clone();
+                        layout.set_size(final_width, f32::MAX);
+                        self.available_text_layout = Some(layout);
+                        self.available_layout_kind = Some(AvailableLayoutKind::Aligned);
+                        self.available_width = Some(final_width);
+                    }
+                } else {
                     self.clear_overflow_state();
                 }
+            } else if self.available_width != Some(final_width) {
+                match self.text_overflow {
+                    TextOverflow::Wrap { .. } => {
+                        let mut layout = text_layout.clone();
+                        layout.set_size(final_width, f32::MAX);
+                        self.available_text_layout = Some(layout);
+                        self.available_layout_kind = Some(AvailableLayoutKind::Wrapped);
+                        self.available_width = Some(final_width);
+                    }
+                    _ => {
+                        self.clear_overflow_state();
+                    }
+                }
             }
-        }
+            overflows
+        };
+
+        let overflow_changed = self.last_overflow_state != Some(overflows);
+        self.last_overflow_state = Some(overflows);
 
         if overflow_changed && let Some(id) = self.view_id {
             id.route_event(
@@ -678,5 +832,101 @@ mod tests {
         };
 
         let _ = text_node;
+    }
+
+    /// An ellipsized layout stays one line even when the text has explicit line
+    /// breaks and every line fits horizontally. Previously `measure_overflow_size`
+    /// measured line 0 while `finalize_for_width` fell back to the full
+    /// multi-line layout when `natural_width <= final_width`, painting the
+    /// remaining lines outside the view's box.
+    #[test]
+    fn ellipsis_keeps_multiline_text_to_one_line_at_every_width() {
+        let ellipsis = TextOverflow::NoWrap(NoWrapOverflow::Ellipsis);
+        let make = |text: &str| {
+            let mut state = TextLayoutState::new(None);
+            state.set_text(text, AttrsList::new(Attrs::new().font_size(14.0)), None);
+            state.set_text_overflow(ellipsis);
+            state
+        };
+
+        let mut single = make("first line");
+        let one_line_height = single.compute_overflow_size(Some(500.0), ellipsis).height;
+
+        // Wide container where all lines fit horizontally.
+        let mut multi = make("first line\nsecond line\nthird line");
+        let max_content = multi.compute_overflow_size(None, ellipsis);
+        assert!(
+            (max_content.height - one_line_height).abs() < 0.5,
+            "max-content height {} != one line {}",
+            max_content.height,
+            one_line_height
+        );
+        let wide_measured = multi.compute_overflow_size(Some(500.0), ellipsis);
+        assert!(
+            (wide_measured.height - one_line_height).abs() < 0.5,
+            "wide measured height {} != one line {}",
+            wide_measured.height,
+            one_line_height
+        );
+        multi.finalize_for_width(500.0);
+        let effective = multi.get_effective_text_layout().expect("effective layout");
+        assert_eq!(effective.visual_line_count(), 1);
+        assert_eq!(effective.text(), "first line...");
+        assert!(
+            (effective.size().height - one_line_height).abs() < 0.5,
+            "effective height {} != one line {}",
+            effective.size().height,
+            one_line_height
+        );
+        assert_eq!(multi.last_overflow_state, Some(true));
+
+        // Narrow container cuts line 0 further and stays one line.
+        let mut narrow = make("a much longer first line\nsecond line");
+        narrow.finalize_for_width(70.0);
+        let narrow_eff = narrow.get_effective_text_layout().expect("narrow layout");
+        assert_eq!(narrow_eff.visual_line_count(), 1);
+        assert!(narrow_eff.text().ends_with("..."), "{}", narrow_eff.text());
+        assert!(!narrow_eff.text().contains('\n'), "{}", narrow_eff.text());
+        assert!(narrow_eff.size().width <= 75.0, "{:?}", narrow_eff.size());
+
+        // Trailing newline alone drops the blank line without adding "...".
+        let mut trailing = make("first line\n");
+        trailing.finalize_for_width(500.0);
+        let trailing_eff = trailing
+            .get_effective_text_layout()
+            .expect("trailing layout");
+        assert_eq!(trailing_eff.visual_line_count(), 1);
+        assert_eq!(trailing_eff.text(), "first line");
+        assert_eq!(trailing.last_overflow_state, Some(false));
+
+        // Leading newline and non-LF line breaks stay one line too.
+        let mut leading = make("\nsecond line");
+        leading.finalize_for_width(500.0);
+        let leading_eff = leading.get_effective_text_layout().expect("leading layout");
+        assert_eq!(leading_eff.visual_line_count(), 1);
+        assert_eq!(leading_eff.text(), "...");
+
+        let mut unicode = make("first\u{2028}second\rthird");
+        unicode.finalize_for_width(500.0);
+        let unicode_eff = unicode.get_effective_text_layout().expect("unicode layout");
+        assert_eq!(unicode_eff.visual_line_count(), 1);
+        assert_eq!(unicode_eff.text(), "first...");
+
+        // Plain NoWrap(Clip) still preserves explicit line breaks.
+        let mut clipped = TextLayoutState::new(None);
+        clipped.set_text(
+            "first\nsecond",
+            AttrsList::new(Attrs::new().font_size(14.0)),
+            None,
+        );
+        clipped.set_text_overflow(TextOverflow::NoWrap(NoWrapOverflow::Clip));
+        clipped.finalize_for_width(500.0);
+        assert_eq!(
+            clipped
+                .get_effective_text_layout()
+                .expect("clipped layout")
+                .visual_line_count(),
+            2
+        );
     }
 }
