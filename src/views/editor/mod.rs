@@ -1135,7 +1135,7 @@ impl Editor {
             self.screen_lines
                 .with_untracked(|sl| {
                     sl.iter_line_info().find(|info| {
-                        info.vline_y <= point.y && info.vline_y + line_height >= point.y
+                        info.vline_y <= point.y && point.y < info.vline_y + line_height
                     })
                 })
                 .map(|info| info.vline_info)
@@ -1143,7 +1143,7 @@ impl Editor {
         let info = info.unwrap_or_else(|| {
             for (y_idx, info) in self.iter_rvlines(false, RVLine::default()).enumerate() {
                 let vline_y = y_idx as f64 * line_height;
-                if vline_y <= point.y && vline_y + line_height >= point.y {
+                if vline_y <= point.y && point.y < vline_y + line_height {
                     return info;
                 }
             }
@@ -1182,7 +1182,7 @@ impl Editor {
             self.screen_lines
                 .with_untracked(|sl| {
                     sl.iter_line_info().find(|info| {
-                        info.vline_y <= point.y && info.vline_y + line_height >= point.y
+                        info.vline_y <= point.y && point.y < info.vline_y + line_height
                     })
                 })
                 .map(|info| info.vline_info)
@@ -1190,7 +1190,7 @@ impl Editor {
         let info = info.unwrap_or_else(|| {
             for (y_idx, info) in self.iter_rvlines(false, RVLine::default()).enumerate() {
                 let vline_y = y_idx as f64 * line_height;
-                if vline_y <= point.y && vline_y + line_height >= point.y {
+                if vline_y <= point.y && point.y < vline_y + line_height {
                     return info;
                 }
             }

@@ -1529,8 +1529,18 @@ fn editor_content(
             // TODO: is there a good way to avoid the calculation of the vline here?
             let vline = editor.vline_of_rvline(rvline);
             let rect =
-                Rect::from_origin_size((x, vline.get() as f64 * line_height), (width, line_height))
-                    .inflate(10.0, 1.0);
+                Rect::from_origin_size((x, vline.get() as f64 * line_height), (width, line_height));
+
+            // While the pointer is down, keep only the line under the pointer
+            // in view: inflating the rect, jumping to the middle, or adding
+            // surrounding lines scrolls text out from under a stationary
+            // pointer, so the next move (or the move macOS sends on mouse-up)
+            // lands on an adjacent line.
+            if editor.active.get_untracked() {
+                return rect;
+            }
+
+            let rect = rect.inflate(10.0, 1.0);
 
             let viewport = viewport.get_untracked();
             let smallest_distance = (viewport.y0 - rect.y0)
