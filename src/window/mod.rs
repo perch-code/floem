@@ -38,6 +38,7 @@ pub struct WindowConfig {
     pub(crate) fullscreen: Option<Fullscreen>,
     pub(crate) window_icon: Option<Icon>,
     pub(crate) title: String,
+    pub(crate) app_id: Option<String>,
     pub(crate) enabled_buttons: WindowButtons,
     pub(crate) resizable: bool,
     pub(crate) undecorated: bool,
@@ -68,6 +69,7 @@ impl Default for WindowConfig {
                 .ok()
                 .and_then(|p| p.file_name().map(|f| f.to_string_lossy().into_owned()))
                 .unwrap_or("Floem Window".to_string()),
+            app_id: None,
             enabled_buttons: WindowButtons::all(),
             resizable: true,
             undecorated: false,
@@ -176,6 +178,18 @@ impl WindowConfig {
     #[inline]
     pub fn title(mut self, title: impl Into<String>) -> Self {
         self.title = title.into();
+        self
+    }
+
+    /// Sets the application ID on Wayland (`xdg_toplevel.set_app_id`) and
+    /// `WM_CLASS` on X11 so Linux compositors and window managers can match
+    /// the window to its `.desktop` entry.
+    ///
+    /// An empty string is ignored. No-op on other platforms.
+    #[inline]
+    pub fn app_id(mut self, app_id: impl Into<String>) -> Self {
+        let app_id = app_id.into();
+        self.app_id = (!app_id.is_empty()).then_some(app_id);
         self
     }
 

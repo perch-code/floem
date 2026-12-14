@@ -453,6 +453,7 @@ impl ApplicationHandle {
             fullscreen,
             window_icon,
             title,
+            app_id,
             enabled_buttons,
             resizable,
             undecorated,
@@ -532,6 +533,21 @@ impl ApplicationHandle {
         #[cfg(not(target_os = "macos"))]
         if !show_titlebar {
             window_attributes = window_attributes.with_decorations(false);
+        }
+
+        #[cfg(all(
+            unix,
+            not(any(
+                target_vendor = "apple",
+                target_os = "android",
+                target_os = "emscripten",
+                target_os = "redox"
+            ))
+        ))]
+        if let Some(app_id) = app_id {
+            use winit::platform::wayland::ActiveEventLoopExtWayland;
+            window_attributes = window_attributes
+                .with_platform_attributes(linux_app_id_attributes(app_id, event_loop.is_wayland()));
         }
 
         #[cfg(target_os = "windows")]
@@ -982,4 +998,70 @@ fn setup_traffic_light_constraints_all_pixels(
     }
 
     Ok(())
+}
+
+#[cfg(all(
+    unix,
+    not(any(
+        target_vendor = "apple",
+        target_os = "android",
+        target_os = "emscripten",
+        target_os = "redox"
+    ))
+))]
+fn linux_app_id_attributes(
+    app_id: String,
+    is_wayland: bool,
+) -> Box<dyn winit::window::PlatformWindowAttributes> {
+    if is_wayland {
+        Box::new(
+            winit::platform::wayland::WindowAttributesWayland::default()
+                .with_name(app_id.clone(), app_id),
+        )
+    } else {
+        Box::new(
+            winit::platform::x11::WindowAttributesX11::default().with_name(app_id.clone(), app_id),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::window::WindowConfig;
+
+    #[test]
+    fn window_config_app_id_ignores_empty_strings() {
+        assert_eq!(WindowConfig::default().app_id, None);
+        assert_eq!(
+            WindowConfig::default().app_id("perch").app_id.as_deref(),
+            Some("perch")
+        );
+        assert_eq!(WindowConfig::default().app_id("").app_id, None);
+    }
+
+    #[cfg(all(
+        unix,
+        not(any(
+            target_vendor = "apple",
+            target_os = "android",
+            target_os = "emscripten",
+            target_os = "redox"
+        ))
+    ))]
+    #[test]
+    fn linux_app_id_attributes_select_wayland_or_x11() {
+        use super::linux_app_id_attributes;
+        use winit::platform::wayland::WindowAttributesWayland;
+        use winit::platform::x11::WindowAttributesX11;
+
+        let wayland = linux_app_id_attributes("perch".into(), true);
+        let wayland = wayland
+            .cast::<WindowAttributesWayland>()
+            .expect("Wayland attributes");
+        assert!(format!("{wayland:?}").contains("\"perch\""));
+
+        let x11 = linux_app_id_attributes("perch".into(), false);
+        let x11 = x11.cast::<WindowAttributesX11>().expect("X11 attributes");
+        assert!(format!("{x11:?}").contains("\"perch\""));
+    }
 }
