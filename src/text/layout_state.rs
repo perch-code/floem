@@ -1,6 +1,6 @@
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, rc::Rc, sync::Arc};
 
-use peniko::kurbo::{Point, Rect};
+use peniko::kurbo::{Point, Rect, Size};
 
 use crate::{
     ViewId,
@@ -51,6 +51,10 @@ custom_event!(TextOverflowChanged);
 #[derive(Clone)]
 pub struct TextLayoutState {
     text_layout: Option<TextLayout>,
+    /// Unwrapped/unaligned natural size of `text_layout`, recorded when text is shaped
+    /// so `text_layout` can be reflowed in-place for `Wrapped`/`Aligned` without retaining
+    /// a second cloned `parley::Layout`.
+    natural_size: Size,
     available_width: Option<f32>,
     available_text_layout: Option<TextLayout>,
     available_layout_kind: Option<AvailableLayoutKind>,
@@ -82,6 +86,7 @@ impl TextLayoutState {
     pub fn new(view_id: Option<ViewId>) -> Self {
         Self {
             text_layout: None,
+            natural_size: Size::ZERO,
             available_width: None,
             available_text_layout: None,
             available_layout_kind: None,
@@ -99,12 +104,23 @@ impl TextLayoutState {
 
     /// Replaces the base text, attributes, and alignment for this state.
     pub fn set_text(&mut self, text: &str, attrs_list: AttrsList, text_align: Option<Alignment>) {
+        self.set_text_shared(Arc::from(text), attrs_list, text_align);
+    }
+
+    /// Replaces the base text using a shared `Arc<str>` to avoid duplicating label strings.
+    pub fn set_text_shared(
+        &mut self,
+        text: Arc<str>,
+        attrs_list: AttrsList,
+        text_align: Option<Alignment>,
+    ) {
         self.attrs_list = attrs_list.clone();
         self.text_align = text_align;
 
         let mut text_layout = TextLayout::new();
         self.apply_text_overflow(&mut text_layout);
-        text_layout.set_text(text, attrs_list, text_align);
+        text_layout.set_text_shared(text, attrs_list, text_align);
+        self.natural_size = text_layout.size();
         self.text_layout = Some(text_layout);
         self.clear_measured();
         self.clear_overflow_state();
@@ -122,14 +138,27 @@ impl TextLayoutState {
         self.set_text(text, attrs_list, text_align);
     }
 
+    /// Replaces the base text (shared `Arc<str>`), attributes, alignment, and overflow mode.
+    pub fn set_text_shared_with_overflow(
+        &mut self,
+        text: Arc<str>,
+        attrs_list: AttrsList,
+        text_align: Option<Alignment>,
+        text_overflow: TextOverflow,
+    ) {
+        self.text_overflow = text_overflow;
+        self.set_text_shared(text, attrs_list, text_align);
+    }
+
     /// Sets the overflow behavior used when finalizing constrained layouts.
     pub fn set_text_overflow(&mut self, text_overflow: TextOverflow) {
         if self.text_overflow != text_overflow {
             self.text_overflow = text_overflow;
-            if let Some(current_text) = self.text().map(str::to_owned) {
+            if let Some(current_text) = self.text().map(Arc::<str>::from) {
                 let mut text_layout = TextLayout::new();
                 self.apply_text_overflow(&mut text_layout);
-                text_layout.set_text(&current_text, self.attrs_list.clone(), self.text_align);
+                text_layout.set_text_shared(current_text, self.attrs_list.clone(), self.text_align);
+                self.natural_size = text_layout.size();
                 self.text_layout = Some(text_layout);
             }
             self.clear_measured();
@@ -225,7 +254,7 @@ impl TextLayoutState {
         match line_break {
             None => {
                 let available_width = width_constraint?;
-                let natural_width = self.text_layout.as_ref()?.size().width as f32;
+                let natural_width = self.natural_size.width as f32;
                 if natural_width <= available_width {
                     return None;
                 }
@@ -424,7 +453,7 @@ impl TextLayoutState {
             TextOverflow::NoWrap(NoWrapOverflow::Ellipsis)
         ) {
             return match self.ellipsis_plan(width_constraint) {
-                None => self.text_layout.as_ref().unwrap().size(),
+                None => self.natural_size,
                 Some((kind @ AvailableLayoutKind::SingleLine { byte_end }, _)) => {
                     let text = self.text_layout.as_ref().unwrap().text()[..byte_end].to_string();
                     let layout = self.build_layout(&text);
@@ -447,14 +476,13 @@ impl TextLayoutState {
             };
         }
 
-        let text_layout = self.text_layout.as_ref().unwrap();
         let Some(available_width) = width_constraint else {
-            return text_layout.size();
+            return self.natural_size;
         };
 
         match text_overflow {
             TextOverflow::Wrap { .. } => {
-                let mut layout = text_layout.clone();
+                let mut layout = self.text_layout.as_ref().unwrap().clone();
                 layout.set_size(available_width, f32::MAX);
                 let size = layout.size();
                 self.last_measured_layout = Some((
@@ -464,7 +492,7 @@ impl TextLayoutState {
                 ));
                 size
             }
-            _ => peniko::kurbo::Size::new(available_width as f64, text_layout.size().height),
+            _ => peniko::kurbo::Size::new(available_width as f64, self.natural_size.height),
         }
     }
 
@@ -544,50 +572,61 @@ impl TextLayoutState {
             }
             overflows
         } else {
-            let text_layout = self.text_layout.as_ref().unwrap();
-            let natural_width = text_layout.size().width as f32;
+            let natural_width = self.natural_size.width as f32;
             let overflows = natural_width > final_width;
 
             if !overflows {
                 if self.text_align.is_some() {
                     let needs_rebuild = self.available_width != Some(final_width)
-                        || self.available_text_layout.is_none()
                         || self.available_layout_kind != Some(AvailableLayoutKind::Aligned);
                     if needs_rebuild {
-                        let mut layout = text_layout.clone();
-                        layout.set_size(final_width, f32::MAX);
-                        self.available_text_layout = Some(layout);
+                        self.text_layout
+                            .as_mut()
+                            .unwrap()
+                            .set_size(final_width, f32::MAX);
+                        self.available_text_layout = None;
                         self.available_layout_kind = Some(AvailableLayoutKind::Aligned);
                         self.available_width = Some(final_width);
                     }
                 } else {
+                    if self.available_layout_kind.is_some() {
+                        self.text_layout.as_mut().unwrap().clear_size();
+                    }
                     self.clear_overflow_state();
                 }
-            } else if self.available_width != Some(final_width) {
+            } else if self.available_width != Some(final_width)
+                || self.available_layout_kind != Some(AvailableLayoutKind::Wrapped)
+            {
                 match self.text_overflow {
                     TextOverflow::Wrap { .. } => {
-                        let layout =
-                            if self.last_measured_layout.as_ref().is_some_and(|(w, k, _)| {
-                                *w == Some(final_width.to_bits())
-                                    && *k == AvailableLayoutKind::Wrapped
-                            }) {
-                                self.last_measured_layout.take().unwrap().2
-                            } else {
-                                let mut layout = text_layout.clone();
-                                layout.set_size(final_width, f32::MAX);
-                                layout
-                            };
-                        self.available_text_layout = Some(layout);
+                        if self.last_measured_layout.as_ref().is_some_and(|(w, k, _)| {
+                            *w == Some(final_width.to_bits()) && *k == AvailableLayoutKind::Wrapped
+                        }) {
+                            let layout = self.last_measured_layout.take().unwrap().2;
+                            self.text_layout = Some(layout);
+                        } else {
+                            self.text_layout
+                                .as_mut()
+                                .unwrap()
+                                .set_size(final_width, f32::MAX);
+                        }
+                        self.available_text_layout = None;
                         self.available_layout_kind = Some(AvailableLayoutKind::Wrapped);
                         self.available_width = Some(final_width);
                     }
                     _ => {
+                        if self.available_layout_kind.is_some() {
+                            self.text_layout.as_mut().unwrap().clear_size();
+                        }
                         self.clear_overflow_state();
                     }
                 }
             }
             overflows
         };
+
+        // Always drop any unused probe layout cached during Taffy's measure pass.
+        self.last_measured_layout = None;
 
         let overflow_changed = self.last_overflow_state != Some(overflows);
         self.last_overflow_state = Some(overflows);

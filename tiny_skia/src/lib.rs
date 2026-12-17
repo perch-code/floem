@@ -28,7 +28,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use swash::FontRef;
 use swash::scale::image::Content;
-use swash::scale::{Render, ScaleContext, Source, StrikeWith};
+use swash::scale::{Render, Source, StrikeWith};
 use swash::zeno::Format;
 use tiny_skia::{LineCap, LineJoin};
 
@@ -96,7 +96,6 @@ thread_local! {
     #[allow(clippy::type_complexity)]
     // The `u32` is a color encoded as a u32 so that it is hashable and eq.
     static GLYPH_CACHE: RefCell<FxHashMap<(GlyphCacheKey, u32), GlyphCacheEntry>> = RefCell::new(FxHashMap::default());
-    static SCALE_CONTEXT: RefCell<ScaleContext> = RefCell::new(ScaleContext::new());
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -128,7 +127,7 @@ fn cache_glyph(
         return opt_glyph;
     };
 
-    let image = SCALE_CONTEXT.with_borrow_mut(|context| {
+    let image = floem_renderer::text::with_scale_context(|context| {
         let mut scaler = context
             .builder(*font_ref)
             .size(font_size)

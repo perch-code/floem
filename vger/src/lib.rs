@@ -2,13 +2,13 @@ mod embolden;
 
 use std::cell::RefCell;
 use std::hash::{Hash, Hasher};
-use std::mem;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::sync::mpsc::sync_channel;
 
 use anyhow::Result;
 use floem_renderer::gpu_resources::GpuResources;
-use floem_renderer::text::{Glyph, GlyphRunProps, NormalizedCoord};
+use floem_renderer::text::{Glyph, GlyphRunProps, NormalizedCoord, with_scale_context};
 use floem_renderer::{Img, Renderer, tiny_skia};
 use floem_vger_rs::defs::{LocalPoint, LocalRect, LocalSize};
 use floem_vger_rs::{GlyphImage, Image, PaintIndex, PixelFormat, Vger};
@@ -20,20 +20,43 @@ use peniko::{
 };
 use rustc_hash::{FxHashMap, FxHasher};
 use swash::FontRef;
-use swash::scale::ScaleContext;
 use wgpu::{
     Adapter, Device, DeviceType, Queue, StoreOp, Surface, SurfaceConfiguration, TextureFormat,
 };
 
 thread_local! {
-    /// Swash [`ScaleContext`] used for CPU glyph rasterization on vger cache misses.
-    /// Thread-local so the `FnOnce` closure passed to `Vger::render_glyph` can
-    /// borrow it without conflicting with the `&mut self` borrow on [`VgerRenderer`].
-    static SCALE_CONTEXT: RefCell<ScaleContext> = RefCell::new(ScaleContext::new());
     /// Caches `(font_blob_id, font_index) -> (valid_font, has_color_strikes)` so
     /// `draw_glyphs` does not re-parse `FontRef::from_index` on every glyph run hit.
     static FONT_INFO_CACHE: RefCell<FxHashMap<(u64, u32), (bool, bool)>> =
         RefCell::new(FxHashMap::default());
+    /// Shares one `Vger` (and its glyph/color atlases + GPU scene buffers) across all
+    /// windows created on the same `wgpu::Device` on the UI thread.
+    static SHARED_VGERS: RefCell<Vec<(Device, Weak<RefCell<Vger>>)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+fn shared_vger(
+    device: &Arc<Device>,
+    queue: &Arc<Queue>,
+    texture_format: TextureFormat,
+    scene_count: usize,
+) -> Rc<RefCell<Vger>> {
+    SHARED_VGERS.with_borrow_mut(|entries| {
+        entries.retain(|(_, weak)| weak.strong_count() > 0);
+        if let Some((_, weak)) = entries.iter().find(|(dev, _)| dev == device.as_ref())
+            && let Some(vger) = weak.upgrade()
+        {
+            return vger;
+        }
+        let vger = Rc::new(RefCell::new(Vger::new_with_scene_count(
+            device.clone(),
+            queue.clone(),
+            texture_format,
+            scene_count,
+        )));
+        entries.push((device.as_ref().clone(), Rc::downgrade(&vger)));
+        vger
+    })
 }
 
 pub struct VgerRenderer {
@@ -42,8 +65,7 @@ pub struct VgerRenderer {
     queue: Arc<Queue>,
     surface: Option<Surface<'static>>,
     offscreen_target: Option<(u32, u32, wgpu::Texture, wgpu::TextureView)>,
-    vger: Vger,
-    alt_vger: Option<Vger>,
+    vger: Rc<RefCell<Vger>>,
     config: SurfaceConfiguration,
     scale: f64,
     transform: Affine,
@@ -62,6 +84,24 @@ pub struct VgerRenderer {
     capture: bool,
     font_embolden: f32,
     adapter: Adapter,
+}
+
+impl Drop for VgerRenderer {
+    fn drop(&mut self) {
+        let this_vger = Rc::downgrade(&self.vger);
+        let is_last = Rc::strong_count(&self.vger) == 1;
+        let _ = SHARED_VGERS.try_with(|entries| {
+            if let Ok(mut entries) = entries.try_borrow_mut() {
+                entries.retain(|(_, weak)| {
+                    if is_last && weak.ptr_eq(&this_vger) {
+                        false
+                    } else {
+                        weak.strong_count() > 0
+                    }
+                });
+            }
+        });
+    }
 }
 
 impl VgerRenderer {
@@ -124,7 +164,7 @@ impl VgerRenderer {
         };
         surface.configure(&device, &config);
 
-        let vger = floem_vger_rs::Vger::new(device.clone(), queue.clone(), texture_format);
+        let vger = shared_vger(&device, &queue, texture_format, latency as usize);
 
         Ok(Self {
             device,
@@ -132,7 +172,6 @@ impl VgerRenderer {
             surface: Some(surface),
             offscreen_target: None,
             vger,
-            alt_vger: None,
             scale,
             config,
             transform: Affine::IDENTITY,
@@ -195,7 +234,7 @@ impl VgerRenderer {
             desired_maximum_frame_latency: 1,
         };
 
-        let vger = floem_vger_rs::Vger::new(device.clone(), queue.clone(), texture_format);
+        let vger = shared_vger(&device, &queue, texture_format, 1);
 
         Ok(Self {
             device,
@@ -203,7 +242,6 @@ impl VgerRenderer {
             surface: None,
             offscreen_target: None,
             vger,
-            alt_vger: None,
             scale,
             config,
             transform: Affine::IDENTITY,
@@ -277,7 +315,7 @@ impl VgerRenderer {
                 if let Some(&idx) = self.solid_paints.get(&key) {
                     return Some(idx);
                 }
-                let idx = self.vger.color_paint(c);
+                let idx = self.vger.borrow_mut().color_paint(c);
                 self.solid_paints.insert(key, idx);
                 idx
             }
@@ -296,8 +334,13 @@ impl VgerRenderer {
                         end.x as f32 * second_stop.offset,
                         end.y as f32 * second_stop.offset,
                     );
-                    self.vger
-                        .linear_gradient(start, end, inner_color, outer_color, 0.0)
+                    self.vger.borrow_mut().linear_gradient(
+                        start,
+                        end,
+                        inner_color,
+                        outer_color,
+                        0.0,
+                    )
                 }
                 GradientKind::Radial { .. } => return None,
                 GradientKind::Sweep { .. } => return None,
@@ -327,7 +370,7 @@ impl VgerRenderer {
         let paint = self
             .brush_to_paint(Color::WHITE)
             .expect("solid white paint");
-        self.vger.render_glyph(
+        self.vger.borrow_mut().render_glyph(
             x,
             y,
             hasher.finish(),
@@ -384,7 +427,7 @@ impl VgerRenderer {
         }
         self.last_scissor = Some(clip);
         let Some(clip) = clip else {
-            self.vger.reset_scissor();
+            self.vger.borrow_mut().reset_scissor();
             return;
         };
         let rect = clip.rect();
@@ -393,13 +436,16 @@ impl VgerRenderer {
         // vger rounds every corner by one radius: the top-left corner's,
         // as a single clip always has been.
         self.vger
+            .borrow_mut()
             .scissor(LocalRect::new(origin, size), clip.radii().top_left as f32);
     }
 
     fn render_image(&mut self) -> Option<peniko::ImageBrush> {
-        let width_align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT - 1;
-        let width = (self.config.width + width_align) & !width_align;
+        let bytes_per_pixel: u32 = 4;
         let height = self.config.height;
+        let row_size = (self.config.width * bytes_per_pixel) as usize;
+        let bytes_per_row = (self.config.width * bytes_per_pixel)
+            .next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
         let texture_desc = wgpu::TextureDescriptor {
             size: wgpu::Extent3d {
                 width: self.config.width,
@@ -429,16 +475,16 @@ impl VgerRenderer {
             ..Default::default()
         };
 
-        self.vger.encode(&desc);
+        self.vger
+            .borrow_mut()
+            .encode_for_format(&desc, TextureFormat::Rgba8Unorm);
 
-        let bytes_per_pixel = 4;
         let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
-            size: (width as u64 * height as u64 * bytes_per_pixel),
+            size: (bytes_per_row as u64 * height as u64),
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let bytes_per_row = width * bytes_per_pixel as u32;
         assert!(bytes_per_row.is_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT));
 
         let mut encoder = self
@@ -476,14 +522,14 @@ impl VgerRenderer {
             }
         }
 
-        let mut cropped_buffer = Vec::new();
-        let buffer: Vec<u8> = slice.get_mapped_range().to_owned();
-
-        let mut cursor = 0;
-        let row_size = self.config.width as usize * bytes_per_pixel as usize;
-        for _ in 0..height {
-            cropped_buffer.extend_from_slice(&buffer[cursor..(cursor + row_size)]);
-            cursor += bytes_per_row as usize;
+        let mut cropped_buffer = Vec::with_capacity(row_size * height as usize);
+        {
+            let mapped = slice.get_mapped_range();
+            let mut cursor = 0;
+            for _ in 0..height {
+                cropped_buffer.extend_from_slice(&mapped[cursor..(cursor + row_size)]);
+                cursor += bytes_per_row as usize;
+            }
         }
 
         Some(peniko::ImageBrush::new(ImageData {
@@ -493,27 +539,12 @@ impl VgerRenderer {
             width: self.config.width,
             height,
         }))
-        // RgbaImage::from_raw(self.config.width, height, cropped_buffer).map(DynamicImage::ImageRgba8)
     }
 }
 
 impl Renderer for VgerRenderer {
     fn begin(&mut self, capture: bool) {
-        // Switch to the capture Vger if needed (not needed headless since primary is Rgba8Unorm)
-        if self.capture != capture {
-            self.capture = capture;
-            if self.surface.is_some() {
-                if self.alt_vger.is_none() {
-                    self.alt_vger = Some(floem_vger_rs::Vger::new(
-                        self.device.clone(),
-                        self.queue.clone(),
-                        TextureFormat::Rgba8Unorm,
-                    ));
-                }
-                mem::swap(&mut self.vger, self.alt_vger.as_mut().unwrap())
-            }
-        }
-
+        self.capture = capture;
         self.transform = Affine::IDENTITY;
         self.clips.clear();
         self.last_scissor = Some(None);
@@ -521,6 +552,7 @@ impl Renderer for VgerRenderer {
         self.alpha = 1.0;
         self.alphas.clear();
         self.vger
+            .borrow_mut()
             .begin(self.config.width as f32, self.config.height as f32, 1.0);
     }
 
@@ -552,7 +584,9 @@ impl Renderer for VgerRenderer {
             let Some(paint) = self.brush_to_paint(brush) else {
                 return;
             };
-            self.vger.stroke_rect(p0, p1, 0.0, width, paint);
+            self.vger
+                .borrow_mut()
+                .stroke_rect(p0, p1, 0.0, width, paint);
             return;
         } else if let Some(rect) = shape.as_rounded_rect() {
             if rect.radii().top_left == rect.radii().top_right
@@ -574,7 +608,9 @@ impl Renderer for VgerRenderer {
                     return;
                 };
                 let radius = (rect.radii().top_left * scale) as f32;
-                self.vger.stroke_rect(p0, p1, radius, width, paint);
+                self.vger
+                    .borrow_mut()
+                    .stroke_rect(p0, p1, radius, width, paint);
                 return;
             }
         } else if let Some(line) = shape.as_line() {
@@ -592,7 +628,7 @@ impl Renderer for VgerRenderer {
             let Some(paint) = self.brush_to_paint(brush) else {
                 return;
             };
-            self.vger.stroke_segment(p0, p1, width, paint);
+            self.vger.borrow_mut().stroke_segment(p0, p1, width, paint);
             return;
         } else if let Some(circle) = shape.as_circle() {
             let center = self.vger_point(circle.center);
@@ -609,6 +645,7 @@ impl Renderer for VgerRenderer {
                 return;
             };
             self.vger
+                .borrow_mut()
                 .stroke_arc(center, r, width, 0.0, std::f32::consts::PI, paint);
             return;
         }
@@ -617,16 +654,17 @@ impl Renderer for VgerRenderer {
             return;
         };
 
+        let mut vger = self.vger.borrow_mut();
         for segment in shape.path_segments(0.001) {
             match segment {
-                peniko::kurbo::PathSeg::Line(ln) => self.vger.stroke_segment(
+                peniko::kurbo::PathSeg::Line(ln) => vger.stroke_segment(
                     self.vger_point(ln.p0),
                     self.vger_point(ln.p1),
                     width,
                     paint,
                 ),
                 peniko::kurbo::PathSeg::Quad(bez) => {
-                    self.vger.stroke_bezier(
+                    vger.stroke_bezier(
                         self.vger_point(bez.p0),
                         self.vger_point(bez.p1),
                         self.vger_point(bez.p2),
@@ -642,7 +680,7 @@ impl Renderer for VgerRenderer {
                         - cubic.p3.to_vec2())
                         / 4.0;
 
-                    self.vger.stroke_bezier(
+                    vger.stroke_bezier(
                         self.vger_point(cubic.p0),
                         self.vger_point(q1.to_point()),
                         self.vger_point(cubic.p3),
@@ -682,6 +720,7 @@ impl Renderer for VgerRenderer {
                 return;
             };
             self.vger
+                .borrow_mut()
                 .fill_rect(vrect, 0.0, paint, (blur_radius * scale) as f32);
             return;
         } else if let Some(rect) = path.as_rounded_rect() {
@@ -709,7 +748,7 @@ impl Renderer for VgerRenderer {
                     return;
                 };
                 // Use `fill_rect` for uniform radii
-                self.vger.fill_rect(
+                self.vger.borrow_mut().fill_rect(
                     vrect,
                     (rect.radii().top_left * scale) as f32,
                     paint,
@@ -731,7 +770,7 @@ impl Renderer for VgerRenderer {
             let Some(paint) = self.brush_to_paint(brush) else {
                 return;
             };
-            self.vger.fill_circle(center, r, paint);
+            self.vger.borrow_mut().fill_circle(center, r, paint);
             return;
         }
 
@@ -739,29 +778,28 @@ impl Renderer for VgerRenderer {
             return;
         };
 
+        let mut vger = self.vger.borrow_mut();
         let mut first = true;
         for segment in path.path_segments(0.001) {
             match segment {
                 peniko::kurbo::PathSeg::Line(line) => {
                     if first {
                         first = false;
-                        self.vger.move_to(self.vger_point(line.p0));
+                        vger.move_to(self.vger_point(line.p0));
                     }
-                    self.vger
-                        .quad_to(self.vger_point(line.p1), self.vger_point(line.p1));
+                    vger.quad_to(self.vger_point(line.p1), self.vger_point(line.p1));
                 }
                 peniko::kurbo::PathSeg::Quad(quad) => {
                     if first {
                         first = false;
-                        self.vger.move_to(self.vger_point(quad.p0));
+                        vger.move_to(self.vger_point(quad.p0));
                     }
-                    self.vger
-                        .quad_to(self.vger_point(quad.p1), self.vger_point(quad.p2));
+                    vger.quad_to(self.vger_point(quad.p1), self.vger_point(quad.p2));
                 }
                 peniko::kurbo::PathSeg::Cubic(cubic) => {
                     if first {
                         first = false;
-                        self.vger.move_to(self.vger_point(cubic.p0));
+                        vger.move_to(self.vger_point(cubic.p0));
                     }
 
                     // Approximates the cubic curve (p0, p1, p2, p3) with a quadratic curve (p0, q1, p3)
@@ -769,12 +807,11 @@ impl Renderer for VgerRenderer {
                         - cubic.p0.to_vec2()
                         - cubic.p3.to_vec2())
                         / 4.0;
-                    self.vger
-                        .quad_to(self.vger_point(q1.to_point()), self.vger_point(cubic.p3));
+                    vger.quad_to(self.vger_point(q1.to_point()), self.vger_point(cubic.p3));
                 }
             }
         }
-        self.vger.fill(paint);
+        vger.fill(paint);
     }
 
     fn draw_glyphs<'a>(
@@ -819,11 +856,13 @@ impl Renderer for VgerRenderer {
         }
 
         let clip = self.clips.current().map(|clip| clip.rect());
+        let embolden = scaled_embolden_strength(self.font_embolden, scale);
         let font_key = glyph_font_key(
             font.data.id(),
             font.index,
             props.normalized_coords,
             props.hint,
+            embolden,
         );
         let Some(paint) = self.brush_to_paint(props.brush) else {
             return;
@@ -831,7 +870,6 @@ impl Renderer for VgerRenderer {
         let skew = props
             .glyph_transform
             .map(|transform| transform.as_coeffs()[0].atan().to_degrees() as f32);
-        let embolden = scaled_embolden_strength(self.font_embolden, scale);
         let scaled_size_f32 = props.font_size * scale_f32;
         let scaled_font_size = scaled_size_f32.round() as u32;
         let synthesis_bits = skew.unwrap_or(0.0).to_bits() & 0xFFFF_FFFE;
@@ -848,6 +886,7 @@ impl Renderer for VgerRenderer {
         };
 
         let mut font_ref_cache: Option<FontRef<'_>> = None;
+        let mut vger = self.vger.borrow_mut();
 
         for glyph in glyphs {
             let glyph_x = pos_x + glyph.x * scale_f32;
@@ -867,7 +906,7 @@ impl Renderer for VgerRenderer {
             };
             let glyph_id = glyph.id as u16;
 
-            self.vger.render_glyph(
+            vger.render_glyph(
                 x,
                 y,
                 font_key,
@@ -927,10 +966,10 @@ impl Renderer for VgerRenderer {
             // goes in as a bitmap of its drawn size.
             let image = &img.img.image;
             self.render_faded_bitmap(x, y, "img", img.hash, width, height, || {
-                let source = image::RgbaImage::from_raw(
+                let source = image::ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(
                     image.width,
                     image.height,
-                    image.data.data().to_vec(),
+                    image.data.data(),
                 )?;
                 let resized = image::imageops::resize(
                     &source,
@@ -943,17 +982,19 @@ impl Renderer for VgerRenderer {
             return;
         }
 
-        self.vger.render_image(x, y, img.hash, width, height, || {
-            let data = img.img.image.data;
-            let (width, height) = (img.img.image.width, img.img.image.height);
+        self.vger
+            .borrow_mut()
+            .render_image(x, y, img.hash, width, height, || {
+                let data = img.img.image.data;
+                let (width, height) = (img.img.image.width, img.img.image.height);
 
-            Image {
-                width,
-                height,
-                data,
-                pixel_format: PixelFormat::Rgba,
-            }
-        });
+                Image {
+                    width,
+                    height,
+                    data,
+                    pixel_format: PixelFormat::Rgba,
+                }
+            });
     }
 
     fn draw_svg<'b>(
@@ -1012,6 +1053,7 @@ impl Renderer for VgerRenderer {
         }
 
         self.vger
+            .borrow_mut()
             .render_svg(x, y, svg.hash, width, height, rasterize, paint);
     }
 
@@ -1020,7 +1062,7 @@ impl Renderer for VgerRenderer {
     }
 
     fn set_z_index(&mut self, z_index: i32) {
-        self.vger.set_z_index(z_index);
+        self.vger.borrow_mut().set_z_index(z_index);
     }
 
     fn clip(&mut self, shape: &impl Shape) {
@@ -1083,7 +1125,9 @@ impl Renderer for VgerRenderer {
                 occlusion_query_set: None,
             };
 
-            self.vger.encode(&desc);
+            self.vger
+                .borrow_mut()
+                .encode_for_format(&desc, self.config.format);
             frame.present();
             None
         } else {
@@ -1126,7 +1170,9 @@ impl Renderer for VgerRenderer {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             };
-            self.vger.encode(&desc);
+            self.vger
+                .borrow_mut()
+                .encode_for_format(&desc, TextureFormat::Rgba8Unorm);
             let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
             None
         }
@@ -1187,12 +1233,19 @@ fn scaled_embolden_strength(font_embolden: f32, scale: f64) -> f32 {
 /// entry and whichever drew first wins; the variation coordinates, without
 /// which every weight and optical size of a variable font does the same;
 /// and hinting.
-fn glyph_font_key(blob_id: u64, index: u32, coords: &[NormalizedCoord], hint: bool) -> u64 {
+fn glyph_font_key(
+    blob_id: u64,
+    index: u32,
+    coords: &[NormalizedCoord],
+    hint: bool,
+    embolden: f32,
+) -> u64 {
     let mut hasher = FxHasher::default();
     blob_id.hash(&mut hasher);
     index.hash(&mut hasher);
     coords.hash(&mut hasher);
     hint.hash(&mut hasher);
+    embolden.to_bits().hash(&mut hasher);
     hasher.finish()
 }
 
@@ -1322,7 +1375,7 @@ impl GlyphRaster<'_> {
     /// Nothing is offset down, the baseline being on a whole pixel
     /// already; should it ever be, swash's y axis points up.
     fn rasterize(&self, glyph_id: u16, x_bin: u8) -> GlyphImage {
-        let image = SCALE_CONTEXT.with_borrow_mut(|ctx| {
+        let image = with_scale_context(|ctx| {
             let mut scaler = ctx
                 .builder(self.font)
                 .size(self.size)
@@ -1415,18 +1468,20 @@ mod tests {
 
     #[test]
     fn faces_of_one_file_and_settings_of_one_face_cache_apart() {
-        let regular = glyph_font_key(7, 0, &[], false);
-        assert_eq!(regular, glyph_font_key(7, 0, &[], false));
+        let regular = glyph_font_key(7, 0, &[], false, 0.0);
+        assert_eq!(regular, glyph_font_key(7, 0, &[], false, 0.0));
         // Bold is another face in the same collection.
-        assert_ne!(regular, glyph_font_key(7, 1, &[], false));
+        assert_ne!(regular, glyph_font_key(7, 1, &[], false, 0.0));
         // Another weight, or optical size, of a variable face.
-        assert_ne!(regular, glyph_font_key(7, 0, &[8192], false));
+        assert_ne!(regular, glyph_font_key(7, 0, &[8192], false, 0.0));
         assert_ne!(
-            glyph_font_key(7, 0, &[8192, 0], false),
-            glyph_font_key(7, 0, &[0, 8192], false)
+            glyph_font_key(7, 0, &[8192, 0], false, 0.0),
+            glyph_font_key(7, 0, &[0, 8192], false, 0.0)
         );
-        assert_ne!(regular, glyph_font_key(7, 0, &[], true));
-        assert_ne!(regular, glyph_font_key(8, 0, &[], false));
+        assert_ne!(regular, glyph_font_key(7, 0, &[], true, 0.0));
+        assert_ne!(regular, glyph_font_key(8, 0, &[], false, 0.0));
+        // Embolden strength (e.g. different DPI scale across windows) caches apart.
+        assert_ne!(regular, glyph_font_key(7, 0, &[], false, 0.25));
     }
 
     fn clip(x0: f64, y0: f64, x1: f64, y1: f64, radius: f64) -> RoundedRect {

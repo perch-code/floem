@@ -1,6 +1,6 @@
 use std::{cell::RefCell, rc::Rc};
 
-use floem_reactive::{Effect, UpdaterEffect};
+use floem_reactive::UpdaterEffect;
 use floem_renderer::{
     Renderer,
     usvg::{self, Tree},
@@ -137,16 +137,36 @@ impl SvgLayoutData {
 }
 
 const SVG_CACHE_MAX_ENTRIES: usize = 512;
-type SvgCacheKey = (String, Option<String>);
-type SvgCacheValue = (Option<Rc<Tree>>, Rc<[u8]>);
+type SvgCacheKey = [u8; 32];
+type SvgCacheValue = (Option<Rc<Tree>>, Rc<[u8]>, Rc<str>);
 
 thread_local! {
     static SVG_PARSE_CACHE: RefCell<FxHashMap<SvgCacheKey, SvgCacheValue>> =
         RefCell::new(FxHashMap::default());
 }
 
+fn svg_content_hash(text: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(text.as_bytes());
+    hasher.finalize().into()
+}
+
+fn svg_cache_key(text_hash: &[u8; 32], style: Option<&str>) -> SvgCacheKey {
+    match style {
+        None => *text_hash,
+        Some(css) => {
+            let mut hasher = Sha256::new();
+            hasher.update(text_hash);
+            hasher.update([0xff]);
+            hasher.update(css.as_bytes());
+            hasher.finalize().into()
+        }
+    }
+}
+
 fn parse_and_hash_svg(text: &str, style: Option<&str>) -> SvgCacheValue {
-    let key = (text.to_owned(), style.map(str::to_owned));
+    let text_hash = svg_content_hash(text);
+    let key = svg_cache_key(&text_hash, style);
     if let Some(hit) = SVG_PARSE_CACHE.with(|cache| cache.borrow().get(&key).cloned()) {
         return hit;
     }
@@ -159,11 +179,9 @@ fn parse_and_hash_svg(text: &str, style: Option<&str>) -> SvgCacheValue {
     )
     .ok()
     .map(Rc::new);
-    let mut hasher = Sha256::new();
-    hasher.update(text.as_bytes());
-    let digest = hasher.finalize();
-    let hash: Rc<[u8]> = Rc::from(&digest[..]);
-    let entry = (svg_tree, hash);
+    let hash: Rc<[u8]> = Rc::from(&text_hash[..]);
+    let interned_text: Rc<str> = Rc::from(text);
+    let entry = (svg_tree, hash, interned_text);
     SVG_PARSE_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         if cache.len() >= SVG_CACHE_MAX_ENTRIES {
@@ -179,7 +197,7 @@ pub struct Svg {
     svg_tree: Option<Rc<Tree>>,
     svg_hash: Option<Rc<[u8]>>,
     svg_style: SvgStyle,
-    svg_string: String,
+    svg_string: Rc<str>,
     svg_css: Option<String>,
     css_prop: Option<Box<dyn SvgCssPropExtractor>>,
     aspect_ratio: f32,
@@ -235,10 +253,11 @@ pub enum SvgOrStyle {
 impl Svg {
     pub fn update_value<S: Into<String>>(self, svg_str: impl Fn() -> S + 'static) -> Self {
         let id = self.id;
-        Effect::new(move |_| {
-            let new_svg_str = svg_str();
-            id.update_state(SvgOrStyle::Svg(new_svg_str.into()));
-        });
+        let initial = UpdaterEffect::new(
+            move || svg_str().into(),
+            move |new_svg_str| id.update_state(SvgOrStyle::Svg(new_svg_str)),
+        );
+        id.update_state(SvgOrStyle::Svg(initial));
         self
     }
 
@@ -256,17 +275,17 @@ pub fn svg(svg_str_fn: impl Into<SvgStrFn> + 'static) -> Svg {
         move |new_svg_str| id.update_state(SvgOrStyle::Svg(new_svg_str)),
     );
     let layout_data = Rc::new(RefCell::new(SvgLayoutData::new()));
-    let (svg_tree, svg_hash) = if initial_svg_str.is_empty() {
-        (None, None)
+    let (svg_tree, svg_hash, svg_string) = if initial_svg_str.is_empty() {
+        (None, None, Rc::from(""))
     } else {
-        let (tree, hash) = parse_and_hash_svg(&initial_svg_str, None);
+        let (tree, hash, interned) = parse_and_hash_svg(&initial_svg_str, None);
         if let Some(t) = tree.as_ref() {
             let size = t.size();
             layout_data
                 .borrow_mut()
                 .set_size(size.width(), size.height());
         }
-        (tree, Some(hash))
+        (tree, Some(hash), interned)
     };
     let aspect_ratio = svg_tree.as_ref().map_or(1., |tree| {
         let size = tree.size();
@@ -281,7 +300,7 @@ pub fn svg(svg_str_fn: impl Into<SvgStrFn> + 'static) -> Svg {
         svg_tree,
         svg_hash,
         svg_style: Default::default(),
-        svg_string: initial_svg_str,
+        svg_string,
         css_prop: None,
         svg_css: None,
         aspect_ratio,
@@ -344,19 +363,27 @@ impl View for Svg {
 
     fn update(&mut self, _cx: &mut crate::context::UpdateCx, state: Box<dyn std::any::Any>) {
         if let Ok(state) = state.downcast::<SvgOrStyle>() {
-            let (text, style) = match *state {
-                SvgOrStyle::Svg(text) => (text, self.svg_css.clone()),
-                SvgOrStyle::Style(css) => (self.svg_string.clone(), Some(css)),
+            let (text, style): (std::borrow::Cow<'_, str>, Option<String>) = match *state {
+                SvgOrStyle::Svg(text) => (std::borrow::Cow::Owned(text), self.svg_css.clone()),
+                SvgOrStyle::Style(css) => (
+                    std::borrow::Cow::Borrowed(self.svg_string.as_ref()),
+                    Some(css),
+                ),
             };
 
-            if text == self.svg_string && style == self.svg_css {
+            let new_hash = svg_content_hash(&text);
+            if style == self.svg_css
+                && self
+                    .svg_hash
+                    .as_deref()
+                    .is_some_and(|h| h == new_hash.as_slice())
+            {
                 return;
             }
 
-            self.svg_string = text.clone();
-            self.svg_css = style.clone();
-
-            let (svg_tree, hash) = parse_and_hash_svg(text.as_str(), style.as_deref());
+            let (svg_tree, hash, interned) = parse_and_hash_svg(&text, style.as_deref());
+            self.svg_string = interned;
+            self.svg_css = style;
             {
                 let mut layout_data = self.layout_data.borrow_mut();
                 if let Some(tree) = svg_tree.as_ref() {

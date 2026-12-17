@@ -2,13 +2,15 @@ use std::{
     cell::{Cell, RefCell},
     num::NonZeroU8,
     ops::{Deref, DerefMut, Range},
-    sync::LazyLock,
+    sync::{Arc, LazyLock},
 };
 
 use floem_renderer::Renderer as _;
-use floem_renderer::text::{AttrsCacheKey, AttrsList, GlyphRunProps, TextBrush};
+use floem_renderer::text::{
+    AttrsCacheKey, AttrsList, GlyphRunProps, TextBrush, with_scale_context,
+};
 use parking_lot::Mutex;
-use parley::swash::{FontRef, scale::ScaleContext, zeno};
+use parley::swash::{FontRef, zeno};
 use parley::{
     Affinity, Alignment, Cursor, FontContext, LayoutContext, Selection,
     layout::{AlignmentOptions, Layout, PositionedInlineBox, PositionedLayoutItem},
@@ -19,6 +21,7 @@ use peniko::{
     kurbo::{Affine, Point, Size},
 };
 use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
 
 use crate::paint::Renderer;
 
@@ -31,26 +34,27 @@ pub static FONT_CONTEXT: LazyLock<Mutex<FontContext>> =
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct ShapedTextKey {
-    text: String,
+    text: Arc<str>,
     attrs: AttrsCacheKey,
     text_wrap_mode: u8,
     overflow_wrap: u8,
 }
 
 const SHAPED_TEXT_CACHE_MAX_ENTRIES: usize = 1024;
+const GLYPH_OUTLINE_BOUNDS_CACHE_MAX_ENTRIES: usize = 4096;
+const GLYPH_BITMAP_ROWS_CACHE_MAX_ENTRIES: usize = 1024;
+const MEASURED_CAP_HEIGHT_CACHE_MAX_ENTRIES: usize = 256;
 
 thread_local! {
     static LAYOUT_CONTEXT: RefCell<LayoutContext<TextBrush>> =
         RefCell::new(LayoutContext::new());
-    static OUTLINE_SCALE_CONTEXT: RefCell<ScaleContext> =
-        RefCell::new(ScaleContext::new());
     static GLYPH_OUTLINE_BOUNDS_CACHE: RefCell<FxHashMap<GlyphOutlineBoundsKey, Option<zeno::Bounds>>> =
         RefCell::new(FxHashMap::default());
     static GLYPH_BITMAP_ROWS_CACHE: RefCell<FxHashMap<GlyphBitmapRowsKey, Option<(f32, f32)>>> =
         RefCell::new(FxHashMap::default());
     static MEASURED_CAP_HEIGHT_CACHE: RefCell<FxHashMap<MeasuredCapHeightKey, Option<f32>>> =
         RefCell::new(FxHashMap::default());
-    static SHAPED_TEXT_CACHE: RefCell<FxHashMap<ShapedTextKey, Layout<TextBrush>>> =
+    static SHAPED_TEXT_CACHE: RefCell<FxHashMap<ShapedTextKey, Arc<Layout<TextBrush>>>> =
         RefCell::new(FxHashMap::default());
 }
 
@@ -58,7 +62,7 @@ thread_local! {
 struct MeasuredCapHeightKey {
     font_blob_id: u64,
     font_index: u32,
-    normalized_coords: Vec<i16>,
+    normalized_coords: SmallVec<[i16; 4]>,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -75,7 +79,7 @@ struct GlyphOutlineBoundsKey {
     font_index: u32,
     glyph_id: u16,
     font_size_bits: u32,
-    normalized_coords: Vec<i16>,
+    normalized_coords: SmallVec<[i16; 4]>,
     skew_bits: u32,
 }
 
@@ -183,8 +187,8 @@ fn expand_tabs(text: &str, tab_width: usize) -> Option<TabInfo> {
 /// This is a higher-level Floem wrapper, not a direct re-export of Parley's
 /// layout type.
 pub struct TextLayout {
-    layout: Layout<TextBrush>,
-    text: String,
+    layout: Arc<Layout<TextBrush>>,
+    text: Arc<str>,
     alignment: Option<Alignment>,
     text_wrap_mode: TextWrapMode,
     overflow_wrap: OverflowWrap,
@@ -282,7 +286,7 @@ impl TextLayout {
             font_index: font.index,
             glyph_id,
             font_size_bits: font_size.to_bits(),
-            normalized_coords: normalized_coords.to_vec(),
+            normalized_coords: SmallVec::from_slice(normalized_coords),
             skew_bits: skew.unwrap_or(0.0).to_bits(),
         };
 
@@ -293,7 +297,7 @@ impl TextLayout {
         }
 
         let font_ref = FontRef::from_index(font.data.data(), font.index as usize)?;
-        let bounds = OUTLINE_SCALE_CONTEXT.with_borrow_mut(|context| {
+        let bounds = with_scale_context(|context| {
             let mut scaler = context
                 .builder(font_ref)
                 .size(font_size)
@@ -312,6 +316,9 @@ impl TextLayout {
         });
 
         GLYPH_OUTLINE_BOUNDS_CACHE.with_borrow_mut(|cache| {
+            if cache.len() >= GLYPH_OUTLINE_BOUNDS_CACHE_MAX_ENTRIES {
+                cache.clear();
+            }
             cache.insert(key, bounds);
         });
         bounds
@@ -392,21 +399,25 @@ impl TextLayout {
         } else {
             width
         };
-        self.layout.break_all_lines(max_advance);
+        let layout = Arc::make_mut(&mut self.layout);
+        layout.break_all_lines(max_advance);
 
         if let Some(align) = self.alignment
             && let Some(width) = width
         {
-            self.layout
-                .align(Some(width), align, AlignmentOptions::default());
+            layout.align(Some(width), align, AlignmentOptions::default());
         }
     }
 
     /// Creates an empty text layout with Floem's default wrapping settings.
     pub fn new() -> Self {
+        thread_local! {
+            static EMPTY_LAYOUT: Arc<Layout<TextBrush>> = Arc::new(Layout::new());
+            static EMPTY_STR: Arc<str> = Arc::from("");
+        }
         Self {
-            layout: Layout::new(),
-            text: String::new(),
+            layout: EMPTY_LAYOUT.with(Arc::clone),
+            text: EMPTY_STR.with(Arc::clone),
             alignment: None,
             text_wrap_mode: TextWrapMode::Wrap,
             overflow_wrap: OverflowWrap::Normal,
@@ -430,24 +441,45 @@ impl TextLayout {
     /// This rebuilds the underlying Parley layout and reapplies the current
     /// wrapping configuration.
     pub fn set_text(&mut self, text: &str, attrs_list: AttrsList, align: Option<Alignment>) {
-        self.text = text.to_string();
+        let shared: Arc<str> = if self.text.as_ref() == text {
+            Arc::clone(&self.text)
+        } else {
+            Arc::from(text)
+        };
+        self.set_text_shared(shared, attrs_list, align);
+    }
+
+    /// Replaces the text content using a caller-owned shared `Arc<str>` to avoid
+    /// duplicating text buffers between views (e.g., `Label`) and `TextLayout`.
+    pub fn set_text_shared(
+        &mut self,
+        text: Arc<str>,
+        attrs_list: AttrsList,
+        align: Option<Alignment>,
+    ) {
+        self.text = text;
         self.alignment = align;
         self.tab_info = self
             .tab_width
-            .and_then(|w| expand_tabs(text, w.get() as usize));
+            .and_then(|w| expand_tabs(&self.text, w.get() as usize));
 
-        let layout_text = self
+        let layout_text: &str = self
             .tab_info
             .as_ref()
-            .map_or(text, |ti| ti.display_text.as_str());
+            .map_or(self.text.as_ref(), |ti| ti.display_text.as_str());
 
         let cache_key = if self.width_opt.is_none()
             && attrs_list.spans().is_empty()
             && attrs_list.inline_boxes().is_empty()
             && layout_text.len() <= 256
         {
+            let key_text = if self.tab_info.is_none() {
+                Arc::clone(&self.text)
+            } else {
+                Arc::from(layout_text)
+            };
             Some(ShapedTextKey {
-                text: layout_text.to_string(),
+                text: key_text,
                 attrs: floem_renderer::text::AttrsOwned::new(attrs_list.defaults()).cache_key(),
                 text_wrap_mode: match self.text_wrap_mode {
                     TextWrapMode::Wrap => 0,
@@ -472,6 +504,11 @@ impl TextLayout {
             }
         }
 
+        // If the current layout is shared (e.g. from cache or EMPTY_LAYOUT),
+        // build directly into a fresh Layout instead of cloning the old one first.
+        if Arc::strong_count(&self.layout) > 1 {
+            self.layout = Arc::new(Layout::new());
+        }
         {
             let mut font_cx = FONT_CONTEXT.lock();
             LAYOUT_CONTEXT.with(|lc| {
@@ -500,7 +537,7 @@ impl TextLayout {
 
                 builder.push_default(StyleProperty::TextWrapMode(self.text_wrap_mode));
                 builder.push_default(StyleProperty::OverflowWrap(self.overflow_wrap));
-                builder.build_into(&mut self.layout, layout_text);
+                builder.build_into(Arc::make_mut(&mut self.layout), layout_text);
             });
         }
 
@@ -512,7 +549,7 @@ impl TextLayout {
                 if cache.len() >= SHAPED_TEXT_CACHE_MAX_ENTRIES {
                     cache.clear();
                 }
-                cache.insert(key, self.layout.clone());
+                cache.insert(key, Arc::clone(&self.layout));
             });
         }
     }
@@ -1002,7 +1039,7 @@ fn measured_cap_height(font: &FontData, font_size: f32, normalized_coords: &[i16
     let key = MeasuredCapHeightKey {
         font_blob_id: font.data.id(),
         font_index: font.index,
-        normalized_coords: normalized_coords.to_vec(),
+        normalized_coords: SmallVec::from_slice(normalized_coords),
     };
     let per_em = MEASURED_CAP_HEIGHT_CACHE.with_borrow(|cache| cache.get(&key).copied());
     let per_em = per_em.unwrap_or_else(|| {
@@ -1015,7 +1052,7 @@ fn measured_cap_height(font: &FontData, font_size: f32, normalized_coords: &[i16
             }
             // At a size of one em in font units, the outline is in font
             // units too, unhinted as the text is drawn.
-            let top = OUTLINE_SCALE_CONTEXT.with_borrow_mut(|context| {
+            let top = with_scale_context(|context| {
                 let mut scaler = context
                     .builder(font_ref)
                     .size(units_per_em)
@@ -1026,6 +1063,9 @@ fn measured_cap_height(font: &FontData, font_size: f32, normalized_coords: &[i16
             (top > 0.0).then_some(top / units_per_em)
         })();
         MEASURED_CAP_HEIGHT_CACHE.with_borrow_mut(|cache| {
+            if cache.len() >= MEASURED_CAP_HEIGHT_CACHE_MAX_ENTRIES {
+                cache.clear();
+            }
             cache.insert(key, per_em);
         });
         per_em
@@ -1050,7 +1090,7 @@ fn glyph_bitmap_rows(font: &FontData, font_size: f32, glyph_id: u16) -> Option<(
     }
 
     let font_ref = FontRef::from_index(font.data.data(), font.index as usize)?;
-    let rows = OUTLINE_SCALE_CONTEXT.with_borrow_mut(|context| {
+    let rows = with_scale_context(|context| {
         let mut scaler = context.builder(font_ref).size(font_size).build();
         let image = scaler.scale_color_bitmap(glyph_id, StrikeWith::BestFit)?;
         let placement = image.placement;
@@ -1063,6 +1103,9 @@ fn glyph_bitmap_rows(font: &FontData, font_size: f32, glyph_id: u16) -> Option<(
     });
 
     GLYPH_BITMAP_ROWS_CACHE.with_borrow_mut(|cache| {
+        if cache.len() >= GLYPH_BITMAP_ROWS_CACHE_MAX_ENTRIES {
+            cache.clear();
+        }
         cache.insert(key, rows);
     });
     rows

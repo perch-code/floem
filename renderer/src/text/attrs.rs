@@ -1,5 +1,7 @@
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::ops::Range;
+use std::sync::Arc;
 
 use crate::text::TextBrush;
 use crate::text::{FontStyle, FontWeight, FontWidth};
@@ -466,6 +468,27 @@ impl<'a> Attrs<'a> {
 /// // Convert back to a borrowed Attrs for use with builders.
 /// let borrowed = owned.as_attrs();
 /// ```
+/// Interns font family slices into shared `Arc<[FamilyOwned]>` handles so
+/// labels/spans sharing a font stack avoid cloning `Vec<FamilyOwned>` and inner `String`s.
+fn intern_family_slice(families: &[FamilyOwned]) -> Arc<[FamilyOwned]> {
+    const MAX_INTERNED: usize = 64;
+    thread_local! {
+        static FAMILY_SLICE_INTERN: RefCell<Vec<Arc<[FamilyOwned]>>> =
+            const { RefCell::new(Vec::new()) };
+    }
+    FAMILY_SLICE_INTERN.with_borrow_mut(|intern| {
+        if let Some(existing) = intern.iter().find(|entry| entry.as_ref() == families) {
+            return Arc::clone(existing);
+        }
+        let shared: Arc<[FamilyOwned]> = Arc::from(families);
+        if intern.len() >= MAX_INTERNED {
+            intern.clear();
+        }
+        intern.push(Arc::clone(&shared));
+        shared
+    })
+}
+
 #[derive(Clone, Debug)]
 pub struct AttrsOwned {
     /// Font size in pixels.
@@ -474,8 +497,8 @@ pub struct AttrsOwned {
     line_height: LineHeightValue,
     /// Text color, or `None` to inherit from the rendering context.
     color: Option<Color>,
-    /// Owned list of font families to try, or `None` to use the system default.
-    family: Option<Vec<FamilyOwned>>,
+    /// Shared list of font families to try, or `None` to use the system default.
+    family: Option<Arc<[FamilyOwned]>>,
     /// Font weight (e.g. normal, bold), or `None` for the default weight.
     weight: Option<FontWeight>,
     /// Font style (normal, italic, oblique), or `None` for normal.
@@ -495,7 +518,7 @@ pub struct AttrsCacheKey {
     line_height_kind: u8,
     line_height_bits: u32,
     color_bits: Option<[u32; 4]>,
-    family: Option<Vec<FamilyOwned>>,
+    family: Option<Arc<[FamilyOwned]>>,
     weight_bits: Option<u32>,
     style_kind: u8,
     style_angle_bits: Option<u32>,
@@ -553,7 +576,7 @@ impl AttrsOwned {
             font_size: attrs.font_size,
             line_height: attrs.line_height,
             color: attrs.color,
-            family: attrs.family.map(|f| f.to_vec()),
+            family: attrs.family.map(intern_family_slice),
             weight: attrs.weight,
             style: attrs.style,
             font_width: attrs.font_width,

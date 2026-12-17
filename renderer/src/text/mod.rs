@@ -9,6 +9,8 @@
 
 mod attrs;
 
+use std::cell::RefCell;
+
 use peniko::{
     BrushRef, Fill, FontData, StyleRef,
     kurbo::{Affine, Point},
@@ -18,6 +20,18 @@ pub use attrs::{Attrs, AttrsCacheKey, AttrsList, AttrsOwned, FamilyOwned, LineHe
 pub use fontique::{FontStyle, FontWeight, FontWidth};
 pub use parley::InlineBox;
 pub use parley::layout::Glyph;
+
+thread_local! {
+    /// Shared per-thread swash [`ScaleContext`] used across text layout measurement
+    /// and renderer glyph rasterization so scratch/hinting caches aren't duplicated.
+    static SHARED_SCALE_CONTEXT: RefCell<parley::swash::scale::ScaleContext> =
+        RefCell::new(parley::swash::scale::ScaleContext::new());
+}
+
+/// Runs `f` with mutable access to the current thread's shared swash [`ScaleContext`].
+pub fn with_scale_context<R>(f: impl FnOnce(&mut parley::swash::scale::ScaleContext) -> R) -> R {
+    SHARED_SCALE_CONTEXT.with_borrow_mut(f)
+}
 
 // --- Brush type for Parley ---
 

@@ -51,37 +51,60 @@ impl GpuResources {
         backends: Option<Backends>,
         window: Arc<dyn Window>,
     ) -> Receiver<Result<(Self, wgpu::Surface<'static>), GpuResourceError>> {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: Backends::from_env().or(backends).unwrap_or(Backends::all()),
-            flags: InstanceFlags::from_env_or_default(),
-            ..Default::default()
-        });
+        let explicit_backends = Backends::from_env().or(backends);
+        let flags = InstanceFlags::from_env_or_default();
         // Channel passing to do async out-of-band within the winit event_loop since wasm can't
         // execute futures with a return value
         let (tx, rx) = sync_channel(1);
 
         spawn({
             async move {
-                let surface = match instance.create_surface(Arc::clone(&window)) {
-                    Ok(surface) => surface,
-                    Err(err) => {
-                        tx.send(Err(GpuResourceError::SurfaceCreationError(err)))
-                            .unwrap();
-                        on_result(window.id());
-                        return;
-                    }
+                // Avoid eagerly loading secondary driver stacks (e.g. OpenGL/EGL alongside
+                // Vulkan on Linux) when no explicit backend override was requested.
+                let explicit_slice;
+                let backend_candidates: &[Backends] = if let Some(explicit) = explicit_backends {
+                    explicit_slice = [explicit];
+                    &explicit_slice
+                } else {
+                    &[Backends::PRIMARY, Backends::SECONDARY]
                 };
 
-                let Ok(adapter) = instance
-                    .request_adapter(&wgpu::RequestAdapterOptions {
-                        power_preference: wgpu::PowerPreference::default(),
-                        compatible_surface: Some(&surface),
-                        force_fallback_adapter: false,
-                    })
-                    .await
-                else {
-                    tx.send(Err(GpuResourceError::AdapterNotFoundError))
-                        .unwrap();
+                let mut chosen: Option<(wgpu::Instance, wgpu::Surface<'static>, wgpu::Adapter)> =
+                    None;
+                let mut last_surface_err: Option<wgpu::CreateSurfaceError> = None;
+
+                for &candidate in backend_candidates {
+                    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+                        backends: candidate,
+                        flags,
+                        ..Default::default()
+                    });
+                    let surface = match instance.create_surface(Arc::clone(&window)) {
+                        Ok(surface) => surface,
+                        Err(err) => {
+                            last_surface_err = Some(err);
+                            continue;
+                        }
+                    };
+                    if let Ok(adapter) = instance
+                        .request_adapter(&wgpu::RequestAdapterOptions {
+                            power_preference: wgpu::PowerPreference::default(),
+                            compatible_surface: Some(&surface),
+                            force_fallback_adapter: false,
+                        })
+                        .await
+                    {
+                        chosen = Some((instance, surface, adapter));
+                        break;
+                    }
+                }
+
+                let Some((instance, surface, adapter)) = chosen else {
+                    let err = match last_surface_err {
+                        Some(err) => GpuResourceError::SurfaceCreationError(err),
+                        None => GpuResourceError::AdapterNotFoundError,
+                    };
+                    tx.send(Err(err)).unwrap();
                     on_result(window.id());
                     return;
                 };
@@ -91,6 +114,7 @@ impl GpuResources {
                         .request_device(&wgpu::DeviceDescriptor {
                             label: None,
                             required_features,
+                            memory_hints: wgpu::MemoryHints::MemoryUsage,
                             ..Default::default()
                         })
                         .await
@@ -116,25 +140,46 @@ impl GpuResources {
         required_features: wgpu::Features,
         backends: Option<Backends>,
     ) -> Result<Self, GpuResourceError> {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: Backends::from_env().or(backends).unwrap_or(Backends::all()),
-            flags: InstanceFlags::from_env_or_default(),
-            ..Default::default()
-        });
+        let explicit_backends = Backends::from_env().or(backends);
+        let flags = InstanceFlags::from_env_or_default();
         futures::executor::block_on(async move {
-            let adapter = instance
-                .request_adapter(&wgpu::RequestAdapterOptions {
-                    power_preference: wgpu::PowerPreference::HighPerformance,
-                    compatible_surface: None,
-                    force_fallback_adapter: false,
-                })
-                .await
-                .map_err(|_| GpuResourceError::AdapterNotFoundError)?;
+            let explicit_slice;
+            let backend_candidates: &[Backends] = if let Some(explicit) = explicit_backends {
+                explicit_slice = [explicit];
+                &explicit_slice
+            } else {
+                &[Backends::PRIMARY, Backends::SECONDARY]
+            };
+
+            let mut chosen: Option<(wgpu::Instance, wgpu::Adapter)> = None;
+            for &candidate in backend_candidates {
+                let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+                    backends: candidate,
+                    flags,
+                    ..Default::default()
+                });
+                if let Ok(adapter) = instance
+                    .request_adapter(&wgpu::RequestAdapterOptions {
+                        power_preference: wgpu::PowerPreference::HighPerformance,
+                        compatible_surface: None,
+                        force_fallback_adapter: false,
+                    })
+                    .await
+                {
+                    chosen = Some((instance, adapter));
+                    break;
+                }
+            }
+
+            let Some((instance, adapter)) = chosen else {
+                return Err(GpuResourceError::AdapterNotFoundError);
+            };
 
             let (device, queue) = adapter
                 .request_device(&wgpu::DeviceDescriptor {
                     label: None,
                     required_features,
+                    memory_hints: wgpu::MemoryHints::MemoryUsage,
                     ..Default::default()
                 })
                 .await

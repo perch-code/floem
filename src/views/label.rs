@@ -1,4 +1,4 @@
-use std::{any::Any, cell::RefCell, fmt::Display, rc::Rc};
+use std::{any::Any, cell::RefCell, fmt::Display, rc::Rc, sync::Arc};
 
 use crate::{
     Clipboard, ViewId,
@@ -96,7 +96,7 @@ enum SelectionState {
 /// A View that can display text from a [`String`]. See [`label`], [`text`], and [`static_label`].
 pub struct Label {
     id: ViewId,
-    label: String,
+    label: Arc<str>,
     /// Layout data containing text layouts and overflow handling logic
     layout_data: Rc<RefCell<TextLayoutState>>,
     selection_state: SelectionState,
@@ -115,7 +115,7 @@ impl Label {
         id.state().borrow_mut().text_layout_state = Some(layout_data.clone());
         let mut label = Label {
             id,
-            label,
+            label: Arc::from(label),
             layout_data,
             text_node: None,
             layout_node: None,
@@ -265,7 +265,12 @@ impl Label {
         let text_overflow = self.label_props.text_overflow();
 
         let mut layout_data = self.layout_data.borrow_mut();
-        layout_data.set_text_with_overflow(&self.label, attrs_list, align, text_overflow);
+        layout_data.set_text_shared_with_overflow(
+            Arc::clone(&self.label),
+            attrs_list,
+            align,
+            text_overflow,
+        );
 
         self.mark_text_measure_dirty();
     }
@@ -518,10 +523,10 @@ impl View for Label {
         if state.is::<String>()
             && let Ok(state) = state.downcast::<String>()
         {
-            if self.label == *state {
+            if self.label.as_ref() == state.as_str() {
                 return;
             }
-            self.label = *state;
+            self.label = Arc::from(*state);
             if self.styled {
                 self.layout_data.borrow_mut().clear_overflow_state();
                 self.set_text_layout();

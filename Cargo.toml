@@ -223,3 +223,6 @@ harness = false
 [[bench]]
 name = "view_creation"
 harness = false
+
+[patch."https://github.com/lapce/vger-rs"]
+floem-vger = { git = "https://github.com/perch-code/vger-rs", branch = "perch" }
