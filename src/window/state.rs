@@ -321,7 +321,9 @@ impl WindowState {
     fn extract_inherited_props(theme: &Style) -> Style {
         let mut inherited_style = Style::new();
         if theme.any_inherited() {
-            let inherited_props = theme.map.iter().filter(|(k, _)| k.inherited());
+            let inherited_props = theme.map.iter().filter(
+                |(k, _)| matches!(k.info, crate::style::StyleKeyInfo::Prop(info) if info.inherited),
+            );
             inherited_style.apply_iter(inherited_props, None);
         }
         inherited_style
@@ -407,17 +409,17 @@ impl WindowState {
 
         let view_state = id.state();
 
-        let cleanup_listeners = view_state.borrow().cleanup_listeners.borrow().clone();
+        let cleanup_listeners = view_state.borrow_mut().take_cleanup_listeners();
         for action in cleanup_listeners {
             action();
         }
 
         let (node, this_element_id, keys) = {
-            let vs = view_state.borrow();
+            let mut vs = view_state.borrow_mut();
             (
                 vs.layout_id,
                 vs.element_id,
-                vs.registered_listener_keys.clone(),
+                vs.take_registered_listener_keys(),
             )
         };
 
@@ -625,7 +627,7 @@ impl WindowState {
 
             let view_id = traversal[i].0;
 
-            if let Some(style_parent) = view_id.state().borrow().style_cx_parent
+            if let Some(style_parent) = view_id.state().borrow().style_cx_parent()
                 && let Some(parent_pos) =
                     traversal[..i].iter().position(|(v, _)| *v == style_parent)
             {
@@ -854,7 +856,7 @@ impl WindowState {
         });
     }
 
-    fn apply_fixed_sizing(&self, style: &mut taffy::Style, root_size: Size) {
+    pub(crate) fn apply_fixed_sizing(&self, style: &mut taffy::Style, root_size: Size) {
         fn definite_length(val: &taffy::style::LengthPercentageAuto) -> Option<f32> {
             let raw = val.into_raw();
             if raw.tag() == taffy::CompactLength::LENGTH_TAG {
@@ -1209,7 +1211,7 @@ impl WindowState {
             .with_borrow(|s| {
                 s.overlays
                     .iter()
-                    .filter_map(|(overlay_id, &overlay_root)| {
+                    .filter_map(|(&overlay_id, &overlay_root)| {
                         if overlay_root != self.root_view_id {
                             return None;
                         }
@@ -1220,8 +1222,8 @@ impl WindowState {
                         let overlay_state_borrow = overlay_state.borrow();
                         let overlay_element_id = overlay_state_borrow.element_id;
                         let overlay_layout_id = overlay_state_borrow.layout_id;
-                        let overlay_transform = overlay_state_borrow.transform;
-                        let font_size_cx = overlay_state_borrow.layout_props.font_size_cx();
+                        let overlay_transform = overlay_state_borrow.transform();
+                        let font_size_cx = overlay_state_borrow.font_size_cx;
                         let style_transform_props =
                             overlay_state_borrow.view_transform_props.clone();
                         drop(overlay_state_borrow);
@@ -1243,7 +1245,9 @@ impl WindowState {
                         let local_pos =
                             Point::new(layout.location.x as f64, layout.location.y as f64);
 
-                        let style_transform = style_transform_props.affine(size, &font_size_cx);
+                        let style_transform = style_transform_props
+                            .as_deref()
+                            .map_or(Affine::IDENTITY, |p| p.affine(size, &font_size_cx));
                         let view_local_transform = style_transform * overlay_transform;
                         let base_local_transform = Affine::translate(-parent_scroll)
                             * Affine::translate(local_pos.to_vec2())
@@ -1293,47 +1297,46 @@ impl WindowState {
                         .unwrap_or_default();
 
                     let mut pos = Point::new(0.0, 0.0);
-                    let font_size_cx = state_borrow.layout_props.font_size_cx();
-                    let layout_props = &state_borrow.layout_props;
+                    let font_size_cx = state_borrow.font_size_cx;
+                    let (inset_left, inset_right, inset_top, inset_bottom) =
+                        if let Some(layout_props) = &state_borrow.layout_props {
+                            (
+                                layout_props.inset_left(),
+                                layout_props.inset_right(),
+                                layout_props.inset_top(),
+                                layout_props.inset_bottom(),
+                            )
+                        } else {
+                            let b = state_borrow.computed_style.builtin();
+                            (
+                                b.inset_left(),
+                                b.inset_right(),
+                                b.inset_top(),
+                                b.inset_bottom(),
+                            )
+                        };
 
                     if let (Some(left), Some(_)) = (
-                        layout_props
-                            .inset_left()
-                            .resolve(root_size.width, &font_size_cx),
-                        layout_props
-                            .inset_right()
-                            .resolve(root_size.width, &font_size_cx),
+                        inset_left.resolve(root_size.width, &font_size_cx),
+                        inset_right.resolve(root_size.width, &font_size_cx),
                     ) {
                         pos.x = left;
-                    } else if let Some(left) = layout_props
-                        .inset_left()
-                        .resolve(root_size.width, &font_size_cx)
-                    {
+                    } else if let Some(left) = inset_left.resolve(root_size.width, &font_size_cx) {
                         pos.x = left;
-                    } else if let Some(right) = layout_props
-                        .inset_right()
-                        .resolve(root_size.width, &font_size_cx)
+                    } else if let Some(right) = inset_right.resolve(root_size.width, &font_size_cx)
                     {
                         pos.x = root_size.width - right - local_bounds.width();
                     }
 
                     if let (Some(top), Some(_)) = (
-                        layout_props
-                            .inset_top()
-                            .resolve(root_size.height, &font_size_cx),
-                        layout_props
-                            .inset_bottom()
-                            .resolve(root_size.height, &font_size_cx),
+                        inset_top.resolve(root_size.height, &font_size_cx),
+                        inset_bottom.resolve(root_size.height, &font_size_cx),
                     ) {
                         pos.y = top;
-                    } else if let Some(top) = layout_props
-                        .inset_top()
-                        .resolve(root_size.height, &font_size_cx)
-                    {
+                    } else if let Some(top) = inset_top.resolve(root_size.height, &font_size_cx) {
                         pos.y = top;
-                    } else if let Some(bottom) = layout_props
-                        .inset_bottom()
-                        .resolve(root_size.height, &font_size_cx)
+                    } else if let Some(bottom) =
+                        inset_bottom.resolve(root_size.height, &font_size_cx)
                     {
                         pos.y = root_size.height - bottom - local_bounds.height();
                     }
@@ -1529,7 +1532,7 @@ impl WindowState {
         // already been styled and does not match any of the requested selectors.
         if element_id.is_view()
             && reason.flags == StyleReasonFlags::SELECTOR
-            && reason.targets.is_empty()
+            && reason.targets().is_empty()
             && let Some(selectors) = reason.selectors
         {
             const LOCAL_INTERACTION_SELECTORS: StyleSelectors = StyleSelectors::HOVER
@@ -1602,15 +1605,24 @@ fn compute_view_box_properties(
     let state = s.states.get(view_id).unwrap();
     let state_borrow = state.borrow();
 
-    let font_size_cx = state_borrow.layout_props.font_size_cx();
-    let style_transform = state_borrow
-        .view_transform_props
-        .affine(size, &font_size_cx);
-    let view_transform = state_borrow.transform;
+    let font_size_cx = state_borrow.font_size_cx;
+    let (style_transform, clip) = if let Some(tp) = &state_borrow.view_transform_props {
+        let style_transform = tp.affine(size, &font_size_cx);
+        let clip = if tp.overflow_x.is_default() && tp.overflow_y.is_default() {
+            None
+        } else {
+            let border_radius = state_borrow
+                .view_style_props
+                .as_ref()
+                .map_or_else(crate::style::BorderRadius::default, |p| p.border_radius());
+            tp.clip_rect_with_radius(local_rect, border_radius, &font_size_cx)
+        };
+        (style_transform, clip)
+    } else {
+        (Affine::IDENTITY, None)
+    };
+    let view_transform = state_borrow.transform();
     let scroll_offset = state_borrow.child_translation;
-    let clip = state_borrow
-        .view_transform_props
-        .clip_rect(local_rect, &font_size_cx);
     let element_id = state_borrow.element_id;
 
     if let Some(pending) = pending_text_finalizes

@@ -68,7 +68,7 @@ use crate::{
     Renderer,
     context::{EventCx, PaintCx, StyleCx, UpdateCx},
     event::EventPropagation,
-    style::{LayoutProps, Style, StyleClassRef},
+    style::{Style, StyleClassRef},
     unit::Length,
     views::{
         DynamicView,
@@ -280,9 +280,13 @@ pub trait ParentView: HasViewId + Sized {
                     if let Some(old_scope) = id.take_children_scope() {
                         old_scope.dispose();
                     }
+                    let old_children = id.children();
                     // Set new children and store new scope
                     id.set_children_vec(new_children);
                     id.set_children_scope(new_scope);
+                    if !old_children.is_empty() {
+                        id.request_remove_views(old_children);
+                    }
                     id.request_all();
                 },
             );
@@ -1304,13 +1308,11 @@ pub(crate) fn paint_outline(cx: &mut PaintCx, style: &ViewStyleProps, rect: Rect
 
 pub(crate) fn paint_border(
     cx: &mut PaintCx,
-    layout_style: &LayoutProps,
+    border: crate::style::Border,
     style: &ViewStyleProps,
     rect: Rect,
 ) {
     if cx.is_vger() {
-        let border = layout_style.border();
-
         let left = border.left.unwrap_or(Stroke::new(0.));
         let top = border.top.unwrap_or(Stroke::new(0.));
         let right = border.right.unwrap_or(Stroke::new(0.));
@@ -1398,7 +1400,6 @@ pub(crate) fn paint_border(
         unit::Pct,
     };
 
-    let border = layout_style.border();
     let borders = [
         (
             border.top.unwrap_or(Stroke::new(0.)),

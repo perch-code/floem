@@ -518,7 +518,7 @@ impl CapturedView {
         let combined_style = view_state.combined_style.clone();
         let focus = view_state.combined_style.builtin().set_focus();
         let focused = window_state.focus_state.current_path().last() == Some(&id.get_element_id());
-        let custom_name = &view_state.debug_name;
+        let custom_name = view_state.debug_name();
         let view = id.view();
         let view = view.borrow();
         let name = custom_name
@@ -586,8 +586,12 @@ pub struct CaptureState {
 
 impl CaptureState {
     pub(crate) fn capture_style(id: ViewId, cx: &mut StyleCx, computed_style: Style) {
-        if let Some(capture) = cx.window_state.capture.as_mut() {
-            capture.computed_styles.insert(id, computed_style);
+        if cx.window_state.capture.is_some() {
+            let mut materialized = cx.inherited.clone();
+            materialized.apply_mut(&computed_style);
+            if let Some(capture) = cx.window_state.capture.as_mut() {
+                capture.computed_styles.insert(id, materialized);
+            }
         }
     }
 }

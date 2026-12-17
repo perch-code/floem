@@ -671,6 +671,7 @@ impl ApplicationHandle {
     }
 
     fn close_window(&mut self, window_id: WindowId, event_loop: &dyn ActiveEventLoop) {
+        self.animating_windows.remove(&window_id);
         if let Some(handle) = self.window_handles.get_mut(&window_id) {
             handle.destroy();
         }

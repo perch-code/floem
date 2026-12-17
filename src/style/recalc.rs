@@ -72,12 +72,18 @@ bitflags! {
 /// Describes why a view has been marked style-dirty. Combines a cheap bitmap of
 /// reason categories with optional payloads for the reasons that carry associated data.
 ///
+#[derive(Clone, Debug, Default)]
+struct StyleReasonExtra {
+    classes_changed: Option<SmallVec<[StyleClassRef; 4]>>,
+    targets: Vec<(crate::ElementId, StyleReason)>,
+}
+
 /// The flags are the primary signal used to decide *how much work* `style_view` needs
 /// to do. The payload fields provide the details needed to actually do that work.
 ///
 /// Invariants:
 /// - `selectors.is_some()` iff `flags.contains(SELECTOR)`
-/// - `targets.is_empty()` iff `!flags.contains(TARGET)`
+/// - `targets().is_empty()` iff `!flags.contains(TARGET)`
 #[derive(Clone, Debug)]
 pub struct StyleReason {
     pub flags: StyleReasonFlags,
@@ -88,18 +94,9 @@ pub struct StyleReason {
     /// none of the now-hovered selectors match any style rules on this view).
     pub selectors: Option<StyleSelectors>,
 
-    pub classes_changed: Option<SmallVec<[StyleClassRef; 4]>>,
-
-    /// Sub-element rectangles owned by this view that need targeted restyling.
-    /// Each entry is `(element_id, reason)` where `element_id` identifies a specific
-    /// box-tree rectangle (e.g. the vertical scrollbar of a scroll view) and `reason`
-    /// describes why that rectangle is dirty (typically `SELECTOR` due to hover/press
-    /// state change on that specific hit region).
-    ///
-    /// Present when `TARGET` is set. `SmallVec<2>` because most views with sub-elements
-    /// have only a small fixed number of them (e.g. scroll view has 3 total, rarely more
-    /// than 2 dirty simultaneously).
-    pub targets: Vec<(crate::ElementId, StyleReason)>,
+    /// Rarely-populated class/target details boxed so `StyleReason` stays 16 bytes inline
+    /// (cutting `UpdateMessage` and `style_dirty` queue footprints by ~3x).
+    extra: Option<Box<StyleReasonExtra>>,
 }
 
 impl StyleReason {
@@ -107,8 +104,30 @@ impl StyleReason {
         Self {
             flags: StyleReasonFlags::empty(),
             selectors: None,
-            classes_changed: None,
-            targets: Vec::new(),
+            extra: None,
+        }
+    }
+
+    pub fn classes_changed(&self) -> Option<&[StyleClassRef]> {
+        self.extra
+            .as_deref()
+            .and_then(|e| e.classes_changed.as_deref())
+    }
+
+    pub fn targets(&self) -> &[(crate::ElementId, StyleReason)] {
+        self.extra.as_deref().map_or(&[], |e| e.targets.as_slice())
+    }
+
+    fn extra_mut(&mut self) -> &mut StyleReasonExtra {
+        self.extra.get_or_insert_with(Default::default)
+    }
+
+    fn cleanup_extra(&mut self) {
+        if let Some(extra) = self.extra.as_deref()
+            && extra.classes_changed.is_none()
+            && extra.targets.is_empty()
+        {
+            self.extra = None;
         }
     }
 
@@ -165,7 +184,7 @@ impl StyleReason {
 
     pub fn add_target(&mut self, id: crate::ElementId, reason: StyleReason) {
         self.flags |= StyleReasonFlags::TARGET;
-        self.targets.push((id, reason));
+        self.extra_mut().targets.push((id, reason));
     }
 
     pub fn animation() -> Self {
@@ -207,7 +226,7 @@ impl StyleReason {
     pub fn class_cx(classes: SmallVec<[StyleClassRef; 4]>) -> Self {
         let mut s = Self::empty();
         s.set_class_cx();
-        s.classes_changed = Some(classes);
+        s.extra_mut().classes_changed = Some(classes);
         s
     }
 
@@ -260,11 +279,11 @@ impl StyleReason {
     }
 
     pub fn has_target_id(&self, id: crate::ElementId) -> bool {
-        self.targets.iter().any(|(tid, _)| *tid == id)
+        self.targets().iter().any(|(tid, _)| *tid == id)
     }
 
     pub fn target_reason(&self, id: crate::ElementId) -> Option<&StyleReason> {
-        self.targets
+        self.targets()
             .iter()
             .find(|(tid, _)| *tid == id)
             .map(|(_, r)| r)
@@ -283,27 +302,32 @@ impl StyleReason {
             _ => {}
         }
 
-        // Merge classes if present
-        match (&mut self.classes_changed, other.classes_changed) {
-            (Some(a), Some(b)) => {
-                for class in b {
-                    if !a.contains(&class) {
-                        a.push(class);
+        if let Some(other_extra) = other.extra {
+            let other_extra = *other_extra;
+            if let Some(b) = other_extra.classes_changed {
+                let extra = self.extra_mut();
+                match &mut extra.classes_changed {
+                    Some(a) => {
+                        for class in b {
+                            if !a.contains(&class) {
+                                a.push(class);
+                            }
+                        }
                     }
+                    None => extra.classes_changed = Some(b),
                 }
             }
-            (None, Some(b)) => {
-                self.classes_changed = Some(b);
-            }
-            _ => {}
-        }
-
-        // Merge per-target reasons
-        for (id, reason) in other.targets {
-            if let Some((_, existing)) = self.targets.iter_mut().find(|(tid, _)| *tid == id) {
-                existing.merge(reason);
-            } else {
-                self.targets.push((id, reason));
+            if !other_extra.targets.is_empty() {
+                let extra = self.extra_mut();
+                for (id, reason) in other_extra.targets {
+                    if let Some((_, existing)) =
+                        extra.targets.iter_mut().find(|(tid, _)| *tid == id)
+                    {
+                        existing.merge(reason);
+                    } else {
+                        extra.targets.push((id, reason));
+                    }
+                }
             }
         }
     }
@@ -318,7 +342,10 @@ impl StyleReason {
             out.selectors = self.selectors;
         }
         if masked.contains(StyleReasonFlags::TARGET) {
-            out.targets = self.targets.clone();
+            let targets = self.targets();
+            if !targets.is_empty() {
+                out.extra_mut().targets = targets.to_vec();
+            }
         }
         out
     }
@@ -329,50 +356,61 @@ impl StyleReason {
         if flag.contains(StyleReasonFlags::SELECTOR) {
             self.selectors = None;
         }
-        if flag.contains(StyleReasonFlags::CLASS_CONTEXT_CHANGE) {
-            self.classes_changed = None;
+        if flag.contains(StyleReasonFlags::CLASS_CONTEXT_CHANGE)
+            && let Some(extra) = self.extra.as_deref_mut()
+        {
+            extra.classes_changed = None;
         }
-        if flag.contains(StyleReasonFlags::TARGET) {
-            self.targets.clear();
+        if flag.contains(StyleReasonFlags::TARGET)
+            && let Some(extra) = self.extra.as_deref_mut()
+        {
+            extra.targets.clear();
         }
+        self.cleanup_extra();
     }
 
     pub fn clear_target(&mut self, id: crate::ElementId) {
-        self.targets.retain(|(tid, _)| *tid != id);
-        if self.targets.is_empty() {
-            self.flags.remove(StyleReasonFlags::TARGET);
+        if let Some(extra) = self.extra.as_deref_mut() {
+            extra.targets.retain(|(tid, _)| *tid != id);
+            if extra.targets.is_empty() {
+                self.flags.remove(StyleReasonFlags::TARGET);
+            }
         }
+        self.cleanup_extra();
     }
 
     pub fn for_children(&self) -> StyleReason {
-        let mut out = self.clone();
-        out.targets.clear();
-        out.classes_changed = None;
-        out.flags.remove(StyleReasonFlags::TARGET);
-        out.flags.remove(StyleReasonFlags::TRANSITION);
-        out.flags.remove(StyleReasonFlags::ANIMATION);
-        out.flags.remove(StyleReasonFlags::STYLE_PASS);
-        out.flags.remove(StyleReasonFlags::VIEW_STYLE);
+        let mut flags = self.flags;
+        flags.remove(StyleReasonFlags::TARGET);
+        flags.remove(StyleReasonFlags::TRANSITION);
+        flags.remove(StyleReasonFlags::ANIMATION);
+        flags.remove(StyleReasonFlags::STYLE_PASS);
+        flags.remove(StyleReasonFlags::VIEW_STYLE);
         // visibility is handled later
-        out.flags.remove(StyleReasonFlags::VISIBILITY);
+        flags.remove(StyleReasonFlags::VISIBILITY);
         // Inherited properties and class context changes are propagated
         // selectively in StyleCx::style_view only when they actually change.
-        out.flags.remove(StyleReasonFlags::INHERITED_CHANGE);
-        out.flags.remove(StyleReasonFlags::CLASS_CONTEXT_CHANGE);
+        flags.remove(StyleReasonFlags::INHERITED_CHANGE);
+        flags.remove(StyleReasonFlags::CLASS_CONTEXT_CHANGE);
 
-        if let Some(selectors) = out.selectors {
+        let selectors = if let Some(selectors) = self.selectors {
             let propagating = selectors.propagating();
             if propagating.is_empty() {
-                out.selectors = None;
-                out.flags.remove(StyleReasonFlags::SELECTOR);
+                flags.remove(StyleReasonFlags::SELECTOR);
+                None
             } else {
-                out.selectors = Some(propagating);
+                Some(propagating)
             }
         } else {
-            out.flags.remove(StyleReasonFlags::SELECTOR);
-        }
+            flags.remove(StyleReasonFlags::SELECTOR);
+            None
+        };
 
-        out
+        StyleReason {
+            flags,
+            selectors,
+            extra: None,
+        }
     }
 
     pub fn with_target(element_id: ElementId, reason: StyleReason) -> Self {
@@ -392,8 +430,7 @@ impl StyleReason {
         Self {
             flags: StyleReasonFlags::all(),
             selectors: None,
-            targets: Vec::new(),
-            classes_changed: None,
+            extra: None,
         }
     }
 }

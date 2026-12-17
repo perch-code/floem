@@ -200,20 +200,21 @@ fn animations_recursive_on_remove(id: ViewId, child_id: ViewId, child_scope: Sco
     let mut wait_for = 0;
     let state = child_id.state();
     let mut state = state.borrow_mut();
-    let animations = &mut state.animations.stack;
     let mut request_style = false;
-    for anim in animations {
-        if anim.run_on_remove && !matches!(anim.repeat_mode, RepeatMode::LoopForever) {
-            anim.reverse_mut();
-            request_style = true;
-            wait_for += 1;
-            let trigger = anim.on_visual_complete;
-            child_scope.create_updater(
-                move || trigger.track(),
-                move |_| {
-                    id.update_state(DynMessage::CompletedAnimation);
-                },
-            );
+    if let Some(anim_state) = &mut state.animation_state {
+        for anim in &mut anim_state.animations.stack {
+            if anim.run_on_remove && !matches!(anim.repeat_mode, RepeatMode::LoopForever) {
+                anim.reverse_mut();
+                request_style = true;
+                wait_for += 1;
+                let trigger = anim.on_visual_complete_trigger();
+                child_scope.create_updater(
+                    move || trigger.track(),
+                    move |_| {
+                        id.update_state(DynMessage::CompletedAnimation);
+                    },
+                );
+            }
         }
     }
     drop(state);
@@ -231,12 +232,13 @@ fn animations_recursive_on_remove(id: ViewId, child_id: ViewId, child_scope: Sco
 fn animations_recursive_on_create(child_id: ViewId) {
     let state = child_id.state();
     let mut state = state.borrow_mut();
-    let animations = &mut state.animations.stack;
     let mut request_style = false;
-    for anim in animations {
-        if anim.run_on_create && !matches!(anim.repeat_mode, RepeatMode::LoopForever) {
-            anim.start_mut();
-            request_style = true;
+    if let Some(anim_state) = &mut state.animation_state {
+        for anim in &mut anim_state.animations.stack {
+            if anim.run_on_create && !matches!(anim.repeat_mode, RepeatMode::LoopForever) {
+                anim.start_mut();
+                request_style = true;
+            }
         }
     }
     drop(state);

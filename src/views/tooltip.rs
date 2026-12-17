@@ -37,8 +37,8 @@ pub struct Tooltip {
     /// Holds the hover point and time token needed to
     /// evaluate if - or when and where - display tooltip.
     hover_point: Option<(Point, TimerToken)>,
-    /// Tooltip overlay view id.
-    overlay: Rc<RefCell<Option<ViewId>>>,
+    /// Tooltip overlay view id (lazily allocated only when a tooltip actually displays).
+    overlay: Option<Rc<RefCell<Option<ViewId>>>>,
     /// Provided by user function that dislays tooltip content.
     tip: Rc<dyn Fn() -> Box<dyn View>>,
     /// A tooltip specific styles (currently its just a delay).
@@ -53,20 +53,14 @@ pub fn tooltip<V: IntoView + 'static, T: IntoView + 'static>(
     let id = ViewId::new();
     let child = child.into_view();
     id.set_children([child]);
-    let overlay = Rc::new(RefCell::new(None));
     Tooltip {
         id,
         tip: Rc::new(move || tip().into_any()),
         hover_point: None,
-        overlay: overlay.clone(),
+        overlay: None,
         style: Default::default(),
     }
     .class(TooltipContainerClass)
-    .on_cleanup(move || {
-        if let Some(overlay_id) = overlay.borrow_mut().take() {
-            remove_overlay(overlay_id);
-        }
-    })
 }
 
 impl View for Tooltip {
@@ -86,16 +80,35 @@ impl View for Tooltip {
                     .style(move |s| s.inset_left(point.x).inset_top(point.y)),
             );
             overlay_id.set_style_parent(self.id);
-            *self.overlay.borrow_mut() = Some(overlay_id);
+            let overlay = self.overlay.get_or_insert_with(|| {
+                let overlay = Rc::new(RefCell::new(None));
+                let cleanup_overlay = overlay.clone();
+                self.id
+                    .state()
+                    .borrow_mut()
+                    .add_cleanup_listener(Rc::new(move || {
+                        if let Some(overlay_id) = cleanup_overlay.borrow_mut().take() {
+                            remove_overlay(overlay_id);
+                        }
+                    }));
+                overlay
+            });
+            *overlay.borrow_mut() = Some(overlay_id);
         }
     }
 
     fn style_pass(&mut self, cx: &mut crate::context::StyleCx<'_>) {
         self.style.read(cx);
-        if self.overlay.borrow().is_some() && self.id.is_hidden() {
-            let id = self.overlay.take().unwrap();
-            self.hover_point = None;
-            remove_overlay(id);
+        if let Some(overlay) = &self.overlay
+            && overlay.borrow().is_some()
+            && self.id.is_hidden()
+        {
+            if let Some((_, token)) = self.hover_point.take() {
+                token.cancel();
+            }
+            if let Some(id) = overlay.borrow_mut().take() {
+                remove_overlay(id);
+            }
         }
     }
 
@@ -112,9 +125,16 @@ impl View for Tooltip {
 }
 
 impl Tooltip {
+    fn has_overlay(&self) -> bool {
+        self.overlay.as_ref().is_some_and(|o| o.borrow().is_some())
+    }
+
     fn handle_event(&mut self, cx: &mut EventCx) -> EventPropagation {
         match &cx.event {
-            Event::Pointer(PointerEvent::Move(pu)) if self.overlay.borrow().is_none() => {
+            Event::Pointer(PointerEvent::Move(pu)) if !self.has_overlay() => {
+                if let Some((_, prev_token)) = self.hover_point.take() {
+                    prev_token.cancel();
+                }
                 let id = self.id();
                 let token = exec_after(self.style.delay(), move |token| {
                     id.update_state(token);
@@ -122,8 +142,12 @@ impl Tooltip {
                 self.hover_point = Some((pu.current.logical_point(), token));
             }
             Event::Pointer(_) | Event::Key(_) => {
-                self.hover_point = None;
-                if let Some(id) = self.overlay.borrow_mut().take() {
+                if let Some((_, prev_token)) = self.hover_point.take() {
+                    prev_token.cancel();
+                }
+                if let Some(overlay) = &self.overlay
+                    && let Some(id) = overlay.borrow_mut().take()
+                {
                     remove_overlay(id);
                 }
             }

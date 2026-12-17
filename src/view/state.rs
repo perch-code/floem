@@ -12,7 +12,8 @@ use crate::{
     style::{
         Background, BorderBottomColor, BorderBottomLeftRadius, BorderBottomRightRadius,
         BorderLeftColor, BorderRightColor, BorderTopColor, BorderTopLeftRadius,
-        BorderTopRightRadius, BoxShadowProp, CursorStyle, InheritedInteractionCx, LayoutProps,
+        BorderTopRightRadius, BoxShadowProp, CompactBoxShadows, CompactBrush, CompactOptionBrush,
+        CompactProp, CompactStroke, CursorStyle, FontSizeCx, InheritedInteractionCx, LayoutProps,
         Outline, OutlineColor, Style, StyleClassRef, StyleSelectors, TransformProps,
         recalc::StyleReason,
     },
@@ -85,15 +86,15 @@ prop_extractor! {
         pub border_bottom_right_radius: BorderBottomRightRadius,
         pub border_progress: crate::style::BorderProgress,
 
-        pub outline: Outline,
-        pub outline_color: OutlineColor,
+        pub outline: CompactProp<Outline, CompactStroke>,
+        pub outline_color: CompactProp<OutlineColor, CompactBrush>,
         pub outline_progress: crate::style::OutlineProgress,
-        pub border_left_color: BorderLeftColor,
-        pub border_top_color: BorderTopColor,
-        pub border_right_color: BorderRightColor,
-        pub border_bottom_color: BorderBottomColor,
-        pub background: Background,
-        pub shadow: BoxShadowProp,
+        pub border_left_color: CompactProp<BorderLeftColor, CompactOptionBrush>,
+        pub border_top_color: CompactProp<BorderTopColor, CompactOptionBrush>,
+        pub border_right_color: CompactProp<BorderRightColor, CompactOptionBrush>,
+        pub border_bottom_color: CompactProp<BorderBottomColor, CompactOptionBrush>,
+        pub background: CompactProp<Background, CompactOptionBrush>,
+        pub shadow: CompactProp<BoxShadowProp, CompactBoxShadows>,
         pub opacity: crate::style::Opacity,
     }
 }
@@ -212,124 +213,229 @@ impl ViewStyleProps {
 }
 
 /// Cached prefix-sum style stack with dirty tracking.
+#[derive(Default)]
 pub struct StyleStack {
-    /// The raw per-decorator styles (same role as Stack<Style>).
-    pub stack: Stack<Style>,
-    /// Prefix-sum cache: `cache[i]` = stack[0..=i] all applied together.
-    /// len() always equals stack.len() after a full recompute, but may be
-    /// shorter when the stack is dirty (new pushes haven't been cached yet).
-    cache: SmallVec<[Style; 3]>,
-    /// Index of the first entry that needs recomputation.
-    /// `dirty_from == stack.len()` means fully clean.
-    dirty_from: usize,
+    /// Slot 0 (typically `view_style_offset`), omitted when empty.
+    view_style: Option<Box<Style>>,
+    /// Slots 1..N (decorator `.style(...)` layers).
+    extra: Vec<Style>,
+    /// Prefix-sum cache: populated only when 2+ non-empty layers must be merged.
+    cache: Vec<Style>,
     /// Cached content hash of the top-of-stack style.
-    /// Computed during `style()` recomputation, avoids O(N) `content_hash()` per lookup.
+    /// Computed during `ensure_clean()`, avoids O(N) `content_hash()` per lookup.
     cached_content_hash: u64,
-}
-
-impl Default for StyleStack {
-    fn default() -> Self {
-        StyleStack {
-            stack: Stack::default(),
-            cache: SmallVec::new(),
-            dirty_from: 0,
-            cached_content_hash: 0,
-        }
-    }
+    /// Index of the first entry that needs recomputation.
+    dirty_from: u32,
+    /// Whether slot 0 has been pushed.
+    has_view_slot: bool,
+    /// Whether `cached_content_hash` is up to date.
+    hash_valid: bool,
 }
 
 impl StyleStack {
+    #[inline]
+    fn len(&self) -> usize {
+        (self.has_view_slot as usize) + self.extra.len()
+    }
+
+    #[inline]
+    fn top(&self) -> Option<&Style> {
+        let len = self.len();
+        if len == 0 {
+            None
+        } else if !self.cache.is_empty() {
+            self.cache.last()
+        } else if len == 2 && self.view_style.is_none() {
+            self.extra.first()
+        } else {
+            self.view_style.as_deref()
+        }
+    }
+
     /// Reserve a slot and return its offset (mirrors Stack::next_offset).
     pub fn next_offset(&mut self) -> StackOffset<Style> {
-        let offset = self.stack.next_offset();
+        let offset = StackOffset {
+            offset: self.len(),
+            phantom: PhantomData,
+        };
         self.mark_dirty(offset.offset);
         offset
     }
 
     pub fn push(&mut self, style: Style) {
-        self.stack.push(style);
+        if !self.has_view_slot && self.extra.is_empty() {
+            self.has_view_slot = true;
+            self.view_style = if style.is_trivially_empty() {
+                None
+            } else {
+                Some(Box::new(style))
+            };
+        } else {
+            if self.extra.is_empty() {
+                self.extra.reserve_exact(1);
+            }
+            self.extra.push(style);
+        }
+        self.hash_valid = false;
     }
 
     pub fn set(&mut self, offset: StackOffset<Style>, value: Style) {
-        self.stack.set(offset, value);
+        if offset.offset == 0 {
+            debug_assert!(self.has_view_slot);
+            self.view_style = if value.is_trivially_empty() {
+                None
+            } else {
+                Some(Box::new(value))
+            };
+        } else {
+            self.extra[offset.offset - 1] = value;
+        }
         self.mark_dirty(offset.offset);
     }
 
     fn mark_dirty(&mut self, idx: usize) {
-        if idx < self.dirty_from {
-            self.dirty_from = idx;
+        if (idx as u32) < self.dirty_from {
+            self.dirty_from = idx as u32;
             self.cache.truncate(idx);
         }
+        self.hash_valid = false;
     }
 
     /// Recompute dirty entries and return the fully-combined style.
     pub fn style(&mut self) -> Style {
-        let len = self.stack.stack.len();
-
-        if len == 0 {
-            self.cache.clear();
-            self.dirty_from = 0;
-            self.cached_content_hash = 0;
-            return Style::new();
-        }
-
-        if self.dirty_from >= len {
-            return self.cache[len - 1].clone();
-        }
-
-        let start = self.dirty_from;
-        self.cache.resize_with(len, Style::new);
-
-        for i in start..len {
-            self.cache[i] = if i == 0 {
-                self.stack.stack[0].clone()
-            } else {
-                let mut combined = self.cache[i - 1].clone();
-                combined.apply_mut(&self.stack.stack[i]);
-                combined
-            };
-        }
-
-        self.dirty_from = len;
-        // Cache the content hash while we have the computed style
-        self.cached_content_hash = self.cache[len - 1].content_hash();
-        self.cache[len - 1].clone()
+        self.ensure_clean();
+        self.top().cloned().unwrap_or_default()
     }
 
     /// Ensure the style stack cache is up-to-date (recompute if dirty)
     /// without returning a clone.
     pub fn ensure_clean(&mut self) {
-        if self.dirty_from < self.stack.stack.len() {
-            let _ = self.style(); // recompute and discard the clone
+        let len = self.len();
+
+        if len == 0 {
+            self.cache.clear();
+            self.dirty_from = 0;
+            self.cached_content_hash = 0;
+            self.hash_valid = true;
+            return;
         }
+
+        if len == 1 {
+            if !self.hash_valid {
+                self.cache.clear();
+                self.cached_content_hash =
+                    self.view_style.as_deref().map_or(0, |s| s.content_hash());
+                self.dirty_from = 1;
+                self.hash_valid = true;
+            }
+            return;
+        }
+
+        if len == 2 && self.view_style.is_none() {
+            if !self.hash_valid {
+                self.cache.clear();
+                self.cached_content_hash = self.extra[0].content_hash();
+                self.dirty_from = 2;
+                self.hash_valid = true;
+            }
+            return;
+        }
+
+        if (self.dirty_from as usize) >= len && self.cache.len() == len && self.hash_valid {
+            return;
+        }
+
+        let start = (self.dirty_from as usize).min(self.cache.len());
+        self.cache.resize_with(len, Style::new);
+
+        for i in start..len {
+            self.cache[i] = if i == 0 {
+                self.view_style.as_deref().cloned().unwrap_or_default()
+            } else {
+                let mut combined = self.cache[i - 1].clone();
+                combined.apply_mut(&self.extra[i - 1]);
+                combined
+            };
+        }
+
+        self.dirty_from = len as u32;
+        self.cached_content_hash = self.cache[len - 1].content_hash();
+        self.hash_valid = true;
     }
 
     /// The content hash of the top-of-stack style. Must call `ensure_clean()` first.
-    /// O(1) field read — the hash is computed during `style()` recomputation.
+    /// O(1) field read — the hash is computed during `ensure_clean()`.
     pub fn content_hash(&self) -> u64 {
         self.cached_content_hash
     }
 
     /// Whether any style layer in the stack defines structural selectors (`:first-child`, etc.).
     pub fn any_has_structural_selectors(&self) -> bool {
-        self.stack
-            .stack
-            .iter()
-            .any(|s| s.has_structural_selectors())
+        self.view_style
+            .as_deref()
+            .is_some_and(|s| s.has_structural_selectors())
+            || self.extra.iter().any(|s| s.has_structural_selectors())
     }
 
     /// Whether the top-of-stack style has responsive selectors. Must call `ensure_clean()` first.
     pub fn has_responsive_selectors(&self) -> bool {
-        self.cache
-            .last()
-            .is_some_and(|s| s.selectors().has_responsive())
+        self.top().is_some_and(|s| s.selectors().has_responsive())
     }
 
     /// Whether the top-of-stack style is cacheable (no structural selectors, no context values).
     pub fn is_cacheable(&self) -> bool {
-        self.cache.last().is_some_and(|s| {
+        self.top().is_some_and(|s| {
             !s.map.is_empty() && !s.has_structural_selectors() && !s.has_context_values()
         })
+    }
+}
+
+/// Lazily allocated animation state for views that actually attach animations or
+/// track descendant exit animations.
+pub(crate) struct ViewAnimationState {
+    pub(crate) animations: Stack<Animation>,
+    pub(crate) combined_pre_animation_style: Style,
+    pub(crate) num_waiting_animations: u16,
+}
+
+/// Cold per-view state boxed lazily on first use.
+pub(crate) struct ViewRareData {
+    pub(crate) dragging_style: Option<Style>,
+    pub(crate) style_cx_parent: Option<ViewId>,
+    pub(crate) user_cursor: Option<CursorStyle>,
+    pub(crate) registered_listener_keys: SmallVec<[listener::EventListenerKey; 2]>,
+    pub(crate) layout: Option<LayoutChanged>,
+    pub(crate) visual_change: Option<VisualChanged>,
+    pub(crate) context_menu: Option<Rc<MenuCallback>>,
+    pub(crate) popout_menu: Option<Rc<MenuCallback>>,
+    pub(crate) cleanup_listeners: CleanupListeners,
+    pub(crate) disable_default_events: HashSet<EventListenerKey>,
+    pub(crate) transform: Affine,
+    pub(crate) debug_name: SmallVec<[String; 1]>,
+    pub(crate) children_scope: Option<Scope>,
+    pub(crate) keyed_children: Option<Vec<(ViewId, Scope)>>,
+    pub(crate) scope: Option<Scope>,
+}
+
+impl Default for ViewRareData {
+    fn default() -> Self {
+        Self {
+            dragging_style: None,
+            style_cx_parent: None,
+            user_cursor: None,
+            registered_listener_keys: SmallVec::new(),
+            layout: None,
+            visual_change: None,
+            context_menu: None,
+            popout_menu: None,
+            cleanup_listeners: Vec::new(),
+            disable_default_events: HashSet::new(),
+            transform: Affine::IDENTITY,
+            debug_name: SmallVec::new(),
+            children_scope: None,
+            keyed_children: None,
+            scope: None,
+        }
     }
 }
 
@@ -344,94 +450,43 @@ pub struct ViewState {
     pub(crate) has_style_selectors: Option<StyleSelectors>,
     // the translation value that this view applies to children elements. Scroll view can use this to scroll.
     pub(crate) child_translation: Vec2,
-    pub(crate) layout_props: LayoutProps,
-    pub(crate) view_style_props: ViewStyleProps,
-    pub(crate) view_transform_props: TransformProps,
-    pub(crate) animations: Stack<Animation>,
-    pub(crate) classes: SmallVec<[StyleClassRef; 4]>,
-    pub(crate) dragging_style: Option<Style>,
-    pub(crate) combined_pre_animation_style: Style,
+    /// Resolved font-size/line-height context (from `computed_style` or active `layout_props`).
+    pub(crate) font_size_cx: FontSizeCx,
+    /// Lazily allocated only when the view has CSS transitions.
+    pub(crate) layout_props: Option<Box<LayoutProps>>,
+    /// Lazily allocated only when the view sets any visual style property or transitions.
+    pub(crate) view_style_props: Option<Box<ViewStyleProps>>,
+    /// Lazily allocated only when the view sets any transform/overflow property or transitions.
+    pub(crate) view_transform_props: Option<Box<TransformProps>>,
+    /// Lazily allocated only when animations are attached or exit-waiting.
+    pub(crate) animation_state: Option<Box<ViewAnimationState>>,
+    pub(crate) classes: SmallVec<[StyleClassRef; 2]>,
     /// The resolved style for this view (base + selectors + classes).
     /// Does NOT include inherited properties from ancestors.
-    ///
-    /// Use for style resolution logic (what did this view define?):
-    /// - Checking if a property is explicitly set on this view
-    /// - Computing class context propagation to children
-    /// - Building style cache keys
     pub(crate) combined_style: Style,
     /// The final computed style including inherited properties from ancestors.
-    /// This is combined_style merged with inherited context (font_size, color, etc.).
-    ///
-    /// Use for rendering and layout (what will the user see?):
-    /// - Layout calculations via prop extractors
-    /// - Visual properties (background, border, transform)
-    /// - Anything that affects what gets rendered
-    /// - Converting to taffy style for layout engine
-    ///
-    /// This DOES NOT have final interpolated values and it DOES NOT resolve properties into points.
     pub(crate) computed_style: Style,
-    /// this can be used to make it so that a view will pull it's style context from a different parent.
-    /// This is useful for overlays that are children of the window root but should pull their style cx from the creating view
-    pub(crate) style_cx_parent: Option<ViewId>,
     /// The inherited properties context for children.
-    /// Contains only properties marked as `inherited` (font-size, color, etc.).
-    ///
-    /// Derived from this view's computed_style (which includes inherited properties
-    /// from ancestors). Children will merge this with their combined_style to produce
-    /// their computed_style.
     pub(crate) style_cx: Style,
     /// The class context containing class definitions for descendants.
-    /// Contains `.class(SomeClass, ...)` nested maps that flow down the tree.
-    ///
-    /// Derived from this view's combined_style (only explicitly set class definitions).
-    /// Children will use this to resolve their class references when computing their
-    /// combined_style.
     pub(crate) class_cx: Style,
     /// the style interaction cx that is saved after computing the final style.
-    /// This will be used as the base interaction for all **children** of this view as these are the inherited interactions
     pub(crate) style_interaction_cx: InheritedInteractionCx,
     /// View-local interaction flags derived from this view's resolved combined style.
-    ///
-    /// This excludes inherited parent interaction and is OR'ed onto StyleCx interaction
-    /// state during fast-path style passes that skip `compute_combined`.
     pub(crate) post_compute_combined_interaction: InheritedInteractionCx,
-    /// This interaction context can be set by a parent on this view. This will be used when building the StyleCx for **this** view.
+    /// This interaction context can be set by a parent on this view.
     pub(crate) parent_set_style_interaction: InheritedInteractionCx,
     /// Controls view visibility for phase transitions.
     pub(crate) visibility: Visibility,
-    /// The cursor style set by the style pass on the view. There is also the [`Self::user_cursor`] that takes precedance over this cursor.
+    /// The cursor style set by the style pass on the view.
     pub(crate) style_cursor: Option<CursorStyle>,
-    /// the cursor style that a user can set on a view through the `ViewId`. This takes precedance over style_cursor.
-    pub(crate) user_cursor: Option<CursorStyle>,
-    pub(crate) taffy_style: taffy::style::Style,
-    pub(crate) event_listeners: FxHashMap<EventListenerKey, EventListenerVec>,
-    /// these are the listeners that are registered in the window state. This is used to efficiently clean up those listeners from the window state.
-    pub(crate) registered_listener_keys: SmallVec<[listener::EventListenerKey; 2]>,
-    pub(crate) layout: Option<LayoutChanged>,
-    pub(crate) visual_change: Option<VisualChanged>,
-    pub(crate) context_menu: Option<Rc<MenuCallback>>,
-    pub(crate) popout_menu: Option<Rc<MenuCallback>>,
-    pub(crate) cleanup_listeners: Rc<RefCell<CleanupListeners>>,
-    pub(crate) num_waiting_animations: u16,
-    pub(crate) disable_default_events: HashSet<EventListenerKey>,
-    /// This transform is user settable and is a transfrom that is applied after the transfrom from the `view_transform_props` which is the transfrom applied by style properties.
-    pub(crate) transform: Affine,
-    pub(crate) debug_name: SmallVec<[String; 1]>,
-    /// Scope for reactive children (used by `ParentView::derived_children`).
-    /// When children are updated reactively, the old scope is disposed.
-    pub(crate) children_scope: Option<Scope>,
-    /// Keyed children state (used by `ParentView::keyed_children`).
-    /// Each child has its own scope that gets disposed when the child is removed.
-    pub(crate) keyed_children: Option<Vec<(ViewId, Scope)>>,
-    /// The scope associated with this view, if any.
-    /// Views that provide context to children should set this scope.
-    /// When set, children can access context provided in this scope.
-    /// The scope hierarchy is kept in sync with the view hierarchy for proper cleanup.
-    pub(crate) scope: Option<Scope>,
-    /// Optional shared text layout state (e.g. `Label`) finalized directly after layout
-    /// without subscribing to window-origin `LayoutChanged` events on every scroll.
+    /// Lazily allocated event listener map (most views have zero listeners).
+    pub(crate) event_listeners: Option<Box<FxHashMap<EventListenerKey, EventListenerVec>>>,
+    /// Optional shared text layout state (e.g. `Label`).
     pub(crate) text_layout_state: Option<Rc<RefCell<crate::text::TextLayoutState>>>,
-    /// `merge_id` of the `computed_style` last extracted into `layout_props`/`view_style_props`/`view_transform_props`.
+    /// Lazily allocated cold per-view fields.
+    pub(crate) rare: Option<Box<ViewRareData>>,
+    /// `merge_id` of the `computed_style` last extracted into prop extractors.
     pub(crate) last_extracted_computed_id: u64,
     /// Whether any extracted property currently has an active transition.
     pub(crate) has_active_transitions: bool,
@@ -464,30 +519,17 @@ impl ViewState {
             element_id,
             style,
             view_style_offset,
-            layout_props: Default::default(),
-            view_style_props: Default::default(),
+            font_size_cx: FontSizeCx::new(14.0, 14.0),
+            layout_props: None,
+            view_style_props: None,
+            view_transform_props: None,
             has_style_selectors: None,
-            animations: Default::default(),
+            animation_state: None,
             classes: SmallVec::new(),
-            combined_pre_animation_style: Style::new(),
             combined_style: Style::new(),
             computed_style: Style::new(),
-            taffy_style: taffy::style::Style::DEFAULT,
-            dragging_style: None,
-            event_listeners: FxHashMap::default(),
-            registered_listener_keys: SmallVec::new(),
-            layout: None,
-            visual_change: None,
-            context_menu: None,
-            popout_menu: None,
+            event_listeners: None,
             child_translation: Vec2::ZERO,
-            cleanup_listeners: Default::default(),
-            num_waiting_animations: 0,
-            disable_default_events: HashSet::new(),
-            view_transform_props: Default::default(),
-            transform: Affine::IDENTITY,
-            debug_name: Default::default(),
-            style_cx_parent: None,
             style_cx: Style::new(),
             class_cx: Style::new(),
             style_interaction_cx: Default::default(),
@@ -495,16 +537,78 @@ impl ViewState {
             parent_set_style_interaction: Default::default(),
             visibility: Visibility::default(),
             style_cursor: None,
-            user_cursor: None,
-            children_scope: None,
-            keyed_children: None,
-            scope: None,
             text_layout_state: None,
+            rare: None,
             last_extracted_computed_id: 0,
             has_active_transitions: false,
             last_box_sync: None,
             box_props_dirty: true,
         }
+    }
+
+    #[inline]
+    pub(crate) fn rare_mut(&mut self) -> &mut ViewRareData {
+        self.rare
+            .get_or_insert_with(|| Box::new(ViewRareData::default()))
+    }
+
+    #[inline]
+    pub(crate) fn animation_state_mut(&mut self) -> &mut ViewAnimationState {
+        if self.animation_state.is_none() {
+            self.animation_state = Some(Box::new(ViewAnimationState {
+                animations: Stack::default(),
+                combined_pre_animation_style: self.combined_style.clone(),
+                num_waiting_animations: 0,
+            }));
+        }
+        self.animation_state.as_deref_mut().unwrap()
+    }
+
+    #[inline]
+    pub(crate) fn num_waiting_animations(&self) -> u16 {
+        self.animation_state
+            .as_ref()
+            .map_or(0, |a| a.num_waiting_animations)
+    }
+
+    #[inline]
+    pub(crate) fn style_cx_parent(&self) -> Option<ViewId> {
+        self.rare.as_ref().and_then(|r| r.style_cx_parent)
+    }
+
+    #[inline]
+    pub(crate) fn transform(&self) -> Affine {
+        self.rare.as_ref().map_or(Affine::IDENTITY, |r| r.transform)
+    }
+
+    #[inline]
+    pub(crate) fn debug_name(&self) -> &[String] {
+        self.rare
+            .as_deref()
+            .map_or(&[], |r| r.debug_name.as_slice())
+    }
+
+    #[inline]
+    pub(crate) fn is_default_event_disabled(&self, key: &EventListenerKey) -> bool {
+        self.rare
+            .as_ref()
+            .is_some_and(|r| r.disable_default_events.contains(key))
+    }
+
+    #[inline]
+    pub(crate) fn take_cleanup_listeners(&mut self) -> CleanupListeners {
+        self.rare
+            .as_mut()
+            .map_or_else(Vec::new, |r| std::mem::take(&mut r.cleanup_listeners))
+    }
+
+    #[inline]
+    pub(crate) fn take_registered_listener_keys(
+        &mut self,
+    ) -> SmallVec<[listener::EventListenerKey; 2]> {
+        self.rare.as_mut().map_or_else(SmallVec::new, |r| {
+            std::mem::take(&mut r.registered_listener_keys)
+        })
     }
 
     pub(crate) fn style(&mut self) -> Style {
@@ -530,7 +634,8 @@ impl ViewState {
     }
 
     pub fn cursor(&self) -> Option<CursorStyle> {
-        self.style_cursor.or(self.user_cursor)
+        self.style_cursor
+            .or_else(|| self.rare.as_ref().and_then(|r| r.user_cursor))
     }
 
     /// Compute the combined style by applying selectors, responsive styles, and classes.
@@ -588,7 +693,9 @@ impl ViewState {
         };
 
         self.has_style_selectors = Some(selectors | base_selectors);
-        self.combined_pre_animation_style = combined.clone();
+        if let Some(anim) = &mut self.animation_state {
+            anim.combined_pre_animation_style = combined.clone();
+        }
         self.combined_style = combined;
     }
 
@@ -596,7 +703,13 @@ impl ViewState {
         &mut self,
         interact_state: &mut crate::style::InteractionState,
     ) -> bool {
-        let mut combined = self.combined_pre_animation_style.clone();
+        let Some(anim_state) = &mut self.animation_state else {
+            return false;
+        };
+        if anim_state.animations.stack.is_empty() {
+            return false;
+        }
+        let mut combined = anim_state.combined_pre_animation_style.clone();
         // ─────────────────────────────────────────────────────────────────────
         // Process animations
         // ─────────────────────────────────────────────────────────────────────
@@ -605,7 +718,7 @@ impl ViewState {
         // it's stored, so animated values override static style values.
         let mut has_active_animation = false;
         {
-            for animation in self
+            for animation in anim_state
                 .animations
                 .stack
                 .iter_mut()
@@ -646,13 +759,14 @@ impl ViewState {
         config: EventCallbackConfig,
     ) {
         self.event_listeners
+            .get_or_insert_with(|| Box::new(FxHashMap::default()))
             .entry(listener)
             .or_default()
             .push((Rc::new(RefCell::new(action)), config));
     }
 
     pub(crate) fn add_cleanup_listener(&mut self, action: Rc<dyn Fn()>) {
-        self.cleanup_listeners.borrow_mut().push(action);
+        self.rare_mut().cleanup_listeners.push(action);
     }
 }
 
@@ -843,5 +957,20 @@ mod tests {
         // Should stay Visible but with the original display (Flex)
         // This is because the transition doesn't update the display value when staying visible
         assert_eq!(phase, VisibilityPhase::Visible(Display::Flex));
+    }
+
+    #[test]
+    fn test_view_state_compact_size() {
+        let vs_size = std::mem::size_of::<ViewState>();
+        let vsp_size = std::mem::size_of::<ViewStyleProps>();
+        let tp_size = std::mem::size_of::<TransformProps>();
+        let ss_size = std::mem::size_of::<StyleStack>();
+        eprintln!(
+            "ViewState={vs_size}B ViewStyleProps={vsp_size}B TransformProps={tp_size}B StyleStack={ss_size}B"
+        );
+        assert!(
+            vs_size <= 640,
+            "ViewState grew unexpectedly large: {vs_size} bytes"
+        );
     }
 }

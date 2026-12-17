@@ -101,7 +101,7 @@ pub trait Decorators: IntoView {
         let intermediate = self.into_intermediate();
         let view_id = intermediate.view_id();
         let state = view_id.state();
-        state.borrow_mut().debug_name.push(name.into());
+        state.borrow_mut().rare_mut().debug_name.push(name.into());
         intermediate
     }
 
@@ -120,12 +120,9 @@ pub trait Decorators: IntoView {
             let apply = apply();
             let state = view_id.state();
             if apply {
-                state.borrow_mut().debug_name.push(name().into());
-            } else {
-                state
-                    .borrow_mut()
-                    .debug_name
-                    .retain_mut(|n| n != &name().into());
+                state.borrow_mut().rare_mut().debug_name.push(name().into());
+            } else if let Some(rare) = &mut state.borrow_mut().rare {
+                rare.debug_name.retain_mut(|n| n != &name().into());
             }
         });
 
@@ -140,7 +137,7 @@ pub trait Decorators: IntoView {
             let style = style(Style::new());
             {
                 let state = view_id.state();
-                state.borrow_mut().dragging_style = Some(style);
+                state.borrow_mut().rare_mut().dragging_style = Some(style);
             }
             view_id.request_style(crate::style::recalc::StyleReason::full_recalc());
         });
@@ -524,7 +521,11 @@ pub trait Decorators: IntoView {
         let view_id = intermediate.view_id();
         let state = view_id.state();
 
-        let offset = state.borrow_mut().animations.next_offset();
+        let offset = state
+            .borrow_mut()
+            .animation_state_mut()
+            .animations
+            .next_offset();
         let initial_animation = UpdaterEffect::new(
             move || animation(Animation::new()),
             move |animation| {
@@ -535,7 +536,11 @@ pub trait Decorators: IntoView {
             effect_state.update(|stack| stack.push((view_id, offset)));
         }
 
-        state.borrow_mut().animations.push(initial_animation);
+        state
+            .borrow_mut()
+            .animation_state_mut()
+            .animations
+            .push(initial_animation);
 
         intermediate
     }

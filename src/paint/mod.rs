@@ -256,6 +256,14 @@ const POST_POP_LAYER: u8 = 1 << 1;
 const POST_OUTLINE: u8 = 1 << 2;
 const POST_VIEW_HOOK: u8 = 1 << 3;
 
+static BORDER_STROKE_BLOOM: std::sync::LazyLock<u128> = std::sync::LazyLock::new(|| {
+    use crate::style::{BorderBottom, BorderLeft, BorderRight, BorderTop, StyleProp};
+    BorderLeft::key().bloom_bit()
+        | BorderTop::key().bloom_bit()
+        | BorderRight::key().bloom_bit()
+        | BorderBottom::key().bloom_bit()
+});
+
 impl GlobalPaintCx<'_> {
     /// Build explicit paint order for entire view tree.
     ///
@@ -423,12 +431,16 @@ impl GlobalPaintCx<'_> {
         let is_view = element_id.is_view();
         let (font_size_cx, opacity, has_outline) = {
             let state = view_state.borrow();
-            let font_size_cx = state.layout_props.font_size_cx();
-            let opacity = is_view
-                .then(|| state.view_style_props.opacity())
-                .map(|opacity| opacity.clamp(0.0, 1.0))
-                .filter(|opacity| *opacity < 1.0 && device_transform.determinant() != 0.0);
-            let has_outline = is_view && state.view_style_props.outline().width != 0.0;
+            let font_size_cx = state.font_size_cx;
+            let (opacity, has_outline) =
+                if is_view && let Some(view_style_props) = &state.view_style_props {
+                    let opacity = Some(view_style_props.opacity().clamp(0.0, 1.0))
+                        .filter(|opacity| *opacity < 1.0 && device_transform.determinant() != 0.0);
+                    let has_outline = view_style_props.outline().width != 0.0;
+                    (opacity, has_outline)
+                } else {
+                    (None, false)
+                };
             (font_size_cx, opacity, has_outline)
         };
 
@@ -453,13 +465,24 @@ impl GlobalPaintCx<'_> {
         }
         if is_view {
             let state = view_state.borrow();
-            paint_bg(&mut cx, &state.view_style_props, layout_rect_local);
-            paint_border(
-                &mut cx,
-                &state.layout_props,
-                &state.view_style_props,
-                layout_rect_local,
-            );
+            if let Some(view_style_props) = &state.view_style_props {
+                paint_bg(&mut cx, view_style_props, layout_rect_local);
+                if let Some(lp) = &state.layout_props {
+                    paint_border(&mut cx, lp.border(), view_style_props, layout_rect_local);
+                } else if state
+                    .computed_style
+                    .might_contain_any_bloom(*BORDER_STROKE_BLOOM)
+                {
+                    let b = state.computed_style.builtin();
+                    let border = crate::style::Border {
+                        left: Some(b.border_left()),
+                        top: Some(b.border_top()),
+                        right: Some(b.border_right()),
+                        bottom: Some(b.border_bottom()),
+                    };
+                    paint_border(&mut cx, border, view_style_props, layout_rect_local);
+                }
+            }
             drop(state);
             // Apply overflow clip (stays active through children)
             if let Some(clip_shape) = clip {
@@ -518,7 +541,7 @@ impl GlobalPaintCx<'_> {
                 .unwrap_or_else(|| s.stale_view_state.clone());
             (view, state)
         });
-        let font_size_cx = view_state.borrow().layout_props.font_size_cx();
+        let font_size_cx = view_state.borrow().font_size_cx;
 
         let mut cx = PaintCx {
             window_state: self.window_state,
@@ -538,7 +561,9 @@ impl GlobalPaintCx<'_> {
         }
         if (post_flags & POST_OUTLINE) != 0 {
             let state = view_state.borrow();
-            paint_outline(&mut cx, &state.view_style_props, layout_rect_local);
+            if let Some(view_style_props) = &state.view_style_props {
+                paint_outline(&mut cx, view_style_props, layout_rect_local);
+            }
         }
         if (post_flags & POST_POP_LAYER) != 0 {
             cx.pop_layer();

@@ -181,7 +181,7 @@ pub(crate) type HashAnyFn = fn(val: &dyn Any) -> u64;
 /// Function pointer type for comparing two style values for equality.
 pub(crate) type EqAnyFn = fn(val1: &dyn Any, val2: &dyn Any) -> bool;
 /// Function pointer type for resolving a stored inherited property into a concrete value.
-pub(crate) type ResolveInheritedAnyFn = fn(val: &dyn Any, style: &Style) -> Rc<dyn Any>;
+pub(crate) type ResolveInheritedAnyFn = fn(val: &Rc<dyn Any>, style: &Style) -> Rc<dyn Any>;
 
 #[derive(Debug)]
 pub struct StylePropInfo {
@@ -305,23 +305,20 @@ impl StylePropInfo {
                     )
                 }
             },
-            resolve_inherited_any: |val, style| {
-                let resolved = match val.downcast_ref::<StyleMapValue<T>>().unwrap_or_else(|| {
+            resolve_inherited_any: |val, style| match val
+                .downcast_ref::<StyleMapValue<T>>()
+                .unwrap_or_else(|| {
                     panic!(
                         "expected type {} for property {}",
                         type_name::<T>(),
                         std::any::type_name::<Name>(),
                     )
                 }) {
-                    StyleMapValue::Val(value) | StyleMapValue::Animated(value) => {
-                        StyleMapValue::Val(value.clone())
-                    }
-                    StyleMapValue::Context(context_value) => {
-                        StyleMapValue::Val(context_value.resolve(style))
-                    }
-                    StyleMapValue::Unset => StyleMapValue::Unset,
-                };
-                Rc::new(resolved)
+                StyleMapValue::Val(_) | StyleMapValue::Unset => Rc::clone(val),
+                StyleMapValue::Animated(value) => Rc::new(StyleMapValue::Val(value.clone())),
+                StyleMapValue::Context(context_value) => {
+                    Rc::new(StyleMapValue::Val(context_value.resolve(style)))
+                }
             },
         }
     }
@@ -485,6 +482,331 @@ impl<P: StyleProp> StylePropReader for Option<P> {
     #[inline]
     fn is_default(state: &Self::State) -> bool {
         state.is_none()
+    }
+}
+
+// ============================================================================
+// Compact extractor storage for large style property types
+// ============================================================================
+
+pub(crate) trait CompactStorage<T: StylePropValue>: Clone + Debug {
+    fn from_value(val: T) -> Self;
+    fn to_value(&self) -> T;
+    fn eq_value(&self, val: &T) -> bool;
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum CompactBrush {
+    Solid(peniko::Color),
+    Gradient(Box<peniko::Gradient>),
+    Image(Box<peniko::ImageBrush>),
+}
+
+impl CompactStorage<peniko::Brush> for CompactBrush {
+    #[inline]
+    fn from_value(val: peniko::Brush) -> Self {
+        match val {
+            peniko::Brush::Solid(c) => Self::Solid(c),
+            peniko::Brush::Gradient(g) => Self::Gradient(Box::new(g)),
+            peniko::Brush::Image(i) => Self::Image(Box::new(i)),
+        }
+    }
+
+    #[inline]
+    fn to_value(&self) -> peniko::Brush {
+        match self {
+            Self::Solid(c) => peniko::Brush::Solid(*c),
+            Self::Gradient(g) => peniko::Brush::Gradient((**g).clone()),
+            Self::Image(i) => peniko::Brush::Image((**i).clone()),
+        }
+    }
+
+    #[inline]
+    fn eq_value(&self, val: &peniko::Brush) -> bool {
+        match (self, val) {
+            (Self::Solid(a), peniko::Brush::Solid(b)) => a == b,
+            (Self::Gradient(a), peniko::Brush::Gradient(b)) => **a == *b,
+            (Self::Image(a), peniko::Brush::Image(b)) => **a == *b,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CompactOptionBrush(Option<CompactBrush>);
+
+impl CompactStorage<Option<peniko::Brush>> for CompactOptionBrush {
+    #[inline]
+    fn from_value(val: Option<peniko::Brush>) -> Self {
+        Self(val.map(CompactBrush::from_value))
+    }
+
+    #[inline]
+    fn to_value(&self) -> Option<peniko::Brush> {
+        self.0.as_ref().map(CompactBrush::to_value)
+    }
+
+    #[inline]
+    fn eq_value(&self, val: &Option<peniko::Brush>) -> bool {
+        match (&self.0, val) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.eq_value(b),
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct StrokeExtras {
+    miter_limit: f64,
+    dash_pattern: peniko::kurbo::Dashes,
+    dash_offset: f64,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CompactStroke {
+    width: f64,
+    extras: Option<Box<StrokeExtras>>,
+    caps_join: u8,
+}
+
+impl CompactStroke {
+    #[inline]
+    fn pack_caps_join(
+        join: peniko::kurbo::Join,
+        start_cap: peniko::kurbo::Cap,
+        end_cap: peniko::kurbo::Cap,
+    ) -> u8 {
+        let j = match join {
+            peniko::kurbo::Join::Bevel => 0u8,
+            peniko::kurbo::Join::Miter => 1u8,
+            peniko::kurbo::Join::Round => 2u8,
+        };
+        let s = match start_cap {
+            peniko::kurbo::Cap::Butt => 0u8,
+            peniko::kurbo::Cap::Square => 1u8,
+            peniko::kurbo::Cap::Round => 2u8,
+        };
+        let e = match end_cap {
+            peniko::kurbo::Cap::Butt => 0u8,
+            peniko::kurbo::Cap::Square => 1u8,
+            peniko::kurbo::Cap::Round => 2u8,
+        };
+        j | (s << 2) | (e << 4)
+    }
+
+    #[inline]
+    fn unpack_caps_join(bits: u8) -> (peniko::kurbo::Join, peniko::kurbo::Cap, peniko::kurbo::Cap) {
+        let join = match bits & 0b11 {
+            0 => peniko::kurbo::Join::Bevel,
+            1 => peniko::kurbo::Join::Miter,
+            _ => peniko::kurbo::Join::Round,
+        };
+        let start_cap = match (bits >> 2) & 0b11 {
+            0 => peniko::kurbo::Cap::Butt,
+            1 => peniko::kurbo::Cap::Square,
+            _ => peniko::kurbo::Cap::Round,
+        };
+        let end_cap = match (bits >> 4) & 0b11 {
+            0 => peniko::kurbo::Cap::Butt,
+            1 => peniko::kurbo::Cap::Square,
+            _ => peniko::kurbo::Cap::Round,
+        };
+        (join, start_cap, end_cap)
+    }
+}
+
+impl CompactStorage<peniko::kurbo::Stroke> for CompactStroke {
+    #[inline]
+    fn from_value(val: peniko::kurbo::Stroke) -> Self {
+        let caps_join = Self::pack_caps_join(val.join, val.start_cap, val.end_cap);
+        let extras =
+            if val.miter_limit == 4.0 && val.dash_pattern.is_empty() && val.dash_offset == 0.0 {
+                None
+            } else {
+                Some(Box::new(StrokeExtras {
+                    miter_limit: val.miter_limit,
+                    dash_pattern: val.dash_pattern,
+                    dash_offset: val.dash_offset,
+                }))
+            };
+        Self {
+            width: val.width,
+            extras,
+            caps_join,
+        }
+    }
+
+    #[inline]
+    fn to_value(&self) -> peniko::kurbo::Stroke {
+        let (join, start_cap, end_cap) = Self::unpack_caps_join(self.caps_join);
+        let (miter_limit, dash_pattern, dash_offset) = match &self.extras {
+            Some(ex) => (ex.miter_limit, ex.dash_pattern.clone(), ex.dash_offset),
+            None => (4.0, peniko::kurbo::Dashes::new(), 0.0),
+        };
+        peniko::kurbo::Stroke {
+            width: self.width,
+            join,
+            miter_limit,
+            start_cap,
+            end_cap,
+            dash_pattern,
+            dash_offset,
+        }
+    }
+
+    #[inline]
+    fn eq_value(&self, val: &peniko::kurbo::Stroke) -> bool {
+        if self.width != val.width
+            || self.caps_join != Self::pack_caps_join(val.join, val.start_cap, val.end_cap)
+        {
+            return false;
+        }
+        match &self.extras {
+            None => val.miter_limit == 4.0 && val.dash_pattern.is_empty() && val.dash_offset == 0.0,
+            Some(ex) => {
+                ex.miter_limit == val.miter_limit
+                    && ex.dash_offset == val.dash_offset
+                    && ex.dash_pattern == val.dash_pattern
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CompactBoxShadows(Option<Box<smallvec::SmallVec<[super::BoxShadow; 3]>>>);
+
+impl CompactStorage<smallvec::SmallVec<[super::BoxShadow; 3]>> for CompactBoxShadows {
+    #[inline]
+    fn from_value(val: smallvec::SmallVec<[super::BoxShadow; 3]>) -> Self {
+        if val.is_empty() {
+            Self(None)
+        } else {
+            Self(Some(Box::new(val)))
+        }
+    }
+
+    #[inline]
+    fn to_value(&self) -> smallvec::SmallVec<[super::BoxShadow; 3]> {
+        match &self.0 {
+            Some(v) => (**v).clone(),
+            None => smallvec::SmallVec::new(),
+        }
+    }
+
+    #[inline]
+    fn eq_value(&self, val: &smallvec::SmallVec<[super::BoxShadow; 3]>) -> bool {
+        match &self.0 {
+            None => val.is_empty(),
+            Some(v) => **v == *val,
+        }
+    }
+}
+
+/// A `StylePropReader` adapter that stores `P::Type` in compact representation `S`
+/// while exposing the exact same `StylePropReader::Type = P::Type` API.
+pub(crate) struct CompactProp<P, S>(std::marker::PhantomData<(P, S)>);
+
+impl<P, S> Clone for CompactProp<P, S> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<P, S> Copy for CompactProp<P, S> {}
+
+impl<P, S> Debug for CompactProp<P, S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("CompactProp")
+    }
+}
+
+impl<P, S> StylePropReader for CompactProp<P, S>
+where
+    P: StyleProp,
+    S: CompactStorage<P::Type>,
+{
+    type State = (S, TransitionState<P::Type>);
+    type Type = P::Type;
+
+    #[inline]
+    fn read(
+        state: &mut Self::State,
+        style: &Style,
+        now: &Instant,
+        request_transition: &mut bool,
+    ) -> bool {
+        if !style.might_contain_key(P::key()) {
+            if state.1.is_default() && !style.has_transitions() && state.1.is_idle() {
+                state.1.mark_initial();
+                return false;
+            }
+            state.1.read(style.get_transition::<P>());
+            let mut changed = false;
+            if !state.1.is_default {
+                let new = P::default_value();
+                if !state.0.eq_value(&new) {
+                    state.1.transition(&Self::get(state), &new);
+                    state.0 = S::from_value(new);
+                    changed = true;
+                }
+                state.1.set_is_default(true);
+            }
+            return changed | state.1.step(now, request_transition);
+        }
+
+        let style_value = style.get_prop_style_value::<P>();
+        let mut prop_animated = false;
+        let (new, is_default) = match style_value {
+            StyleValue::Context(_) => {
+                unreachable!("context values should resolve during property reads")
+            }
+            StyleValue::Animated(val) => {
+                *request_transition = true;
+                prop_animated = true;
+                (val, false)
+            }
+            StyleValue::Val(val) => (val, false),
+            StyleValue::Unset | StyleValue::Base => {
+                if state.1.is_default() && !style.has_transitions() && state.1.is_idle() {
+                    state.1.mark_initial();
+                    return false;
+                }
+                (P::default_value(), true)
+            }
+        };
+        state.1.read(style.get_transition::<P>());
+
+        let changed = !state.0.eq_value(&new);
+        if changed && !prop_animated {
+            state.1.transition(&Self::get(state), &new);
+            state.0 = S::from_value(new);
+        } else if prop_animated {
+            state.0 = S::from_value(new);
+        }
+        state.1.set_is_default(is_default);
+        changed | state.1.step(now, request_transition)
+    }
+
+    #[inline]
+    fn get(state: &Self::State) -> Self::Type {
+        if state.1.is_active() {
+            state.1.get(&state.0.to_value())
+        } else {
+            state.0.to_value()
+        }
+    }
+
+    fn new() -> Self::State {
+        (
+            S::from_value(P::default_value()),
+            TransitionState::default(),
+        )
+    }
+
+    #[inline]
+    fn is_default(state: &Self::State) -> bool {
+        state.1.is_default()
     }
 }
 

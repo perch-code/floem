@@ -135,7 +135,7 @@ impl<'a> StyleCx<'a> {
         let style_parent = view_id
             .state()
             .borrow()
-            .style_cx_parent
+            .style_cx_parent()
             .or_else(|| view_id.parent());
 
         // Initialize inherited and class contexts separately
@@ -191,7 +191,7 @@ impl<'a> StyleCx<'a> {
         }
 
         let targeted_elements = reason
-            .targets
+            .targets()
             .iter()
             .map(|(id, r)| (*id, r.clone()))
             .collect();
@@ -280,7 +280,8 @@ impl<'a> StyleCx<'a> {
             }
         }
 
-        let propagate_class_cx_without_restyle = if let Some(changed) = &self.reason.classes_changed
+        let propagate_class_cx_without_restyle = if let Some(changed) =
+            self.reason.classes_changed()
             && !changed.iter().any(|c| classes.contains(c))
         {
             self.reason
@@ -358,7 +359,9 @@ impl<'a> StyleCx<'a> {
             if let Some(hit) = cache_hit {
                 // Cache hit — restore all compute_combined() outputs, no Style clone needed
                 let mut vs = view_state.borrow_mut();
-                vs.combined_pre_animation_style = hit.combined_style.clone();
+                if let Some(anim) = &mut vs.animation_state {
+                    anim.combined_pre_animation_style = hit.combined_style.clone();
+                }
                 vs.combined_style = hit.combined_style;
                 vs.has_style_selectors = hit.has_style_selectors;
                 vs.post_compute_combined_interaction = hit.post_interact;
@@ -461,13 +464,12 @@ impl<'a> StyleCx<'a> {
                 }
             }
 
-            // Compute the final style by merging inherited context with direct style
+            // Compute the final style by attaching inherited context directly without
+            // cloning `self.inherited`'s FxHashMap onto every styled view.
             let computed_style = if self.direct.map.is_empty() {
                 self.inherited.clone()
             } else {
-                let mut computed = self.inherited.clone();
-                computed.apply_mut(&self.direct);
-                computed.with_inherited_context(&self.inherited)
+                self.direct.clone().with_inherited_context(&self.inherited)
             };
 
             // ─────────────────────────────────────────────────────────────────────
@@ -483,6 +485,19 @@ impl<'a> StyleCx<'a> {
 
             {
                 let mut vs = view_state.borrow_mut();
+
+                // If CSS transitions appeared on a view that previously skipped
+                // allocating `LayoutProps`, seed it from the previous `computed_style`
+                // so the upcoming Phase 7 extraction transitions smoothly from old → new.
+                if vs.layout_props.is_none()
+                    && computed_style.has_transitions()
+                    && vs.last_extracted_computed_id != 0
+                {
+                    let mut lp = Box::new(crate::style::LayoutProps::default());
+                    let mut dummy_transition = false;
+                    lp.read_explicit(&vs.computed_style, &self.now, &mut dummy_transition);
+                    vs.layout_props = Some(lp);
+                }
 
                 vs.style_cx = self.inherited.clone();
                 vs.class_cx = self.class_context.clone();
@@ -548,22 +563,66 @@ impl<'a> StyleCx<'a> {
                     // borrow needed for the extractors. This includes animated values.
                     let computed = vs.computed_style.clone();
 
-                    // Layout properties (padding, margin, size, etc.)
-                    let layout_changed =
-                        vs.layout_props
-                            .read_explicit(&computed, &self.now, &mut transitioning);
+                    // Layout properties: only allocate `LayoutProps` when transitions are present;
+                    // otherwise track `font_size_cx` directly and build taffy styles on demand.
+                    let layout_changed = if vs.layout_props.is_some() || computed.has_transitions()
+                    {
+                        let lp = vs
+                            .layout_props
+                            .get_or_insert_with(|| Box::new(crate::style::LayoutProps::default()));
+                        let changed = lp.read_explicit(&computed, &self.now, &mut transitioning);
+                        let new_font_size_cx = lp.font_size_cx();
+                        let font_changed = new_font_size_cx != vs.font_size_cx;
+                        vs.font_size_cx = new_font_size_cx;
+                        changed || font_changed
+                    } else {
+                        let new_font_size_cx = computed.font_size_cx();
+                        let font_changed = new_font_size_cx != vs.font_size_cx;
+                        vs.font_size_cx = new_font_size_cx;
+                        font_changed
+                    };
 
-                    // View style properties (background, border, etc.)
-                    need_paint |=
-                        vs.view_style_props
-                            .read_explicit(&computed, &self.now, &mut transitioning);
+                    // View style properties (background, border, radius, outline, shadow, opacity)
+                    let old_radius = vs.view_style_props.as_ref().map(|p| p.border_radius());
+                    let style_props_changed = if vs.view_style_props.is_some()
+                        || computed.might_contain_any_bloom(*VIEW_STYLE_PROPS_BLOOM)
+                        || computed.has_transitions()
+                    {
+                        let props = vs.view_style_props.get_or_insert_with(|| {
+                            Box::new(crate::view::state::ViewStyleProps::default())
+                        });
+                        props.read_explicit(&computed, &self.now, &mut transitioning)
+                    } else {
+                        false
+                    };
+                    need_paint |= style_props_changed;
 
-                    // Transform properties (translate, scale, rotation)
-                    let box_tree_changed = vs.view_transform_props.read_explicit(
-                        &computed,
-                        &self.now,
-                        &mut transitioning,
-                    );
+                    // Transform properties (translate, scale, rotation, overflow)
+                    let mut box_tree_changed = if vs.view_transform_props.is_some()
+                        || computed.might_contain_any_bloom(*TRANSFORM_PROPS_BLOOM)
+                        || computed.has_transitions()
+                    {
+                        let props = vs.view_transform_props.get_or_insert_with(|| {
+                            Box::new(crate::style::TransformProps::default())
+                        });
+                        props.read_explicit(&computed, &self.now, &mut transitioning)
+                    } else {
+                        false
+                    };
+
+                    // If border radius changed on a view with non-default overflow clipping,
+                    // notify the box tree so the rounded clip rect updates.
+                    if style_props_changed
+                        && !box_tree_changed
+                        && let Some(tp) = &vs.view_transform_props
+                        && (!tp.overflow_x.is_default() || !tp.overflow_y.is_default())
+                    {
+                        let new_radius = vs.view_style_props.as_ref().map(|p| p.border_radius());
+                        if old_radius != new_radius {
+                            box_tree_changed = true;
+                        }
+                    }
+
                     if box_tree_changed || layout_changed {
                         vs.box_props_dirty = true;
                     }
@@ -640,12 +699,17 @@ impl<'a> StyleCx<'a> {
                     computed_display,
                     || {
                         let count = animations_on_remove(view_id, Scope::current());
-                        view_state.borrow_mut().num_waiting_animations = count;
+                        let mut vs = view_state.borrow_mut();
+                        if count > 0 {
+                            vs.animation_state_mut().num_waiting_animations = count;
+                        } else if let Some(anim) = &mut vs.animation_state {
+                            anim.num_waiting_animations = 0;
+                        }
                         count > 0
                     },
                     || animations_on_create(view_id),
                     || stop_reset_remove_animations(view_id),
-                    || view_state.borrow().num_waiting_animations,
+                    || view_state.borrow().num_waiting_animations(),
                 );
 
                 if old_phase != phase {
@@ -662,28 +726,36 @@ impl<'a> StyleCx<'a> {
                 // Phase 8.1: Get the final hidden state for view queries, layout, etc.
                 // Update taffy style if layout properties changed (must happen after visibility phase override)
                 // ─────────────────────────────────────────────────────────────────────
-                let mut vs = view_state.borrow_mut();
+                let vs = view_state.borrow();
                 let is_hidden_final = self.view_interact_state.is_hidden
                     || display_override.is_some_and(|d| d == taffy::Display::None);
-                let mut taffy_style = vs
-                    .combined_style
-                    .to_taffy_style_with_layout_props(&vs.layout_props);
+                let mut taffy_style = if let Some(lp) = &vs.layout_props {
+                    vs.combined_style.to_taffy_style_with_layout_props(lp)
+                } else {
+                    vs.combined_style
+                        .to_taffy_style_with_font_size_cx(vs.font_size_cx)
+                };
                 if let Some(display_override) = display_override {
                     taffy_style.display = display_override;
                 }
+                if self.window_state.fixed_elements.contains(&view_id)
+                    && vs.combined_style.builtin().is_fixed()
+                {
+                    let root_size = self.window_state.root_size / self.window_state.user_scale;
+                    self.window_state
+                        .apply_fixed_sizing(&mut taffy_style, root_size);
+                }
 
-                if taffy_style != vs.taffy_style {
-                    let taffy_node = vs.layout_id;
-                    vs.taffy_style = taffy_style.clone();
-                    view_id
-                        .taffy()
-                        .borrow_mut()
-                        .set_style(taffy_node, taffy_style.clone())
-                        .unwrap();
+                let taffy_node = vs.layout_id;
+                let taffy_rc = view_id.taffy();
+                let mut taffy = taffy_rc.borrow_mut();
+                if taffy.style(taffy_node).ok() != Some(&taffy_style) {
+                    taffy.set_style(taffy_node, taffy_style).unwrap();
                     if !is_hidden_final {
                         self.window_state.needs_layout = true;
                     }
                 }
+                drop(taffy);
                 // ─────────────────────────────────────────────────────────────────────
                 // Phase 8.2: Update box tree visiblity dependent props  (must happen after visibility phase override)
                 // ─────────────────────────────────────────────────────────────────────
@@ -851,7 +923,7 @@ impl<'a> StyleCx<'a> {
             let view_state = view_id.state();
             let view_state = view_state.borrow();
             (
-                view_state.style_cx_parent.or_else(|| view_id.parent()),
+                view_state.style_cx_parent().or_else(|| view_id.parent()),
                 view_state.parent_set_style_interaction,
             )
         };
@@ -902,25 +974,59 @@ impl<'a> StyleCx<'a> {
 
 // Animation helper functions used by StyleCx::style_view
 
+static VIEW_STYLE_PROPS_BLOOM: std::sync::LazyLock<u128> = std::sync::LazyLock::new(|| {
+    use super::*;
+    BorderTopLeftRadius::key().bloom_bit()
+        | BorderTopRightRadius::key().bloom_bit()
+        | BorderBottomLeftRadius::key().bloom_bit()
+        | BorderBottomRightRadius::key().bloom_bit()
+        | BorderProgress::key().bloom_bit()
+        | Outline::key().bloom_bit()
+        | OutlineColor::key().bloom_bit()
+        | OutlineProgress::key().bloom_bit()
+        | BorderLeftColor::key().bloom_bit()
+        | BorderTopColor::key().bloom_bit()
+        | BorderRightColor::key().bloom_bit()
+        | BorderBottomColor::key().bloom_bit()
+        | Background::key().bloom_bit()
+        | BoxShadowProp::key().bloom_bit()
+        | Opacity::key().bloom_bit()
+});
+
+static TRANSFORM_PROPS_BLOOM: std::sync::LazyLock<u128> = std::sync::LazyLock::new(|| {
+    use super::*;
+    ScaleX::key().bloom_bit()
+        | ScaleY::key().bloom_bit()
+        | TranslateX::key().bloom_bit()
+        | TranslateY::key().bloom_bit()
+        | Rotation::key().bloom_bit()
+        | RotateAbout::key().bloom_bit()
+        | ScaleAbout::key().bloom_bit()
+        | Transform::key().bloom_bit()
+        | OverflowX::key().bloom_bit()
+        | OverflowY::key().bloom_bit()
+});
+
 fn animations_on_remove(id: ViewId, scope: Scope) -> u16 {
     let mut wait_for = 0;
     let state = id.state();
     let mut state = state.borrow_mut();
-    state.num_waiting_animations = 0;
-    let animations = &mut state.animations.stack;
     let mut request_style = false;
-    for anim in animations {
-        if anim.run_on_remove && !matches!(anim.repeat_mode, RepeatMode::LoopForever) {
-            anim.reverse_mut();
-            request_style = true;
-            wait_for += 1;
-            let trigger = anim.on_visual_complete;
-            scope.create_updater(
-                move || trigger.track(),
-                move |_| {
-                    id.transition_anim_complete();
-                },
-            );
+    if let Some(anim_state) = &mut state.animation_state {
+        anim_state.num_waiting_animations = 0;
+        for anim in &mut anim_state.animations.stack {
+            if anim.run_on_remove && !matches!(anim.repeat_mode, RepeatMode::LoopForever) {
+                anim.reverse_mut();
+                request_style = true;
+                wait_for += 1;
+                let trigger = anim.on_visual_complete_trigger();
+                scope.create_updater(
+                    move || trigger.track(),
+                    move |_| {
+                        id.transition_anim_complete();
+                    },
+                );
+            }
         }
     }
     drop(state);
@@ -936,15 +1042,16 @@ fn animations_on_remove(id: ViewId, scope: Scope) -> u16 {
 fn stop_reset_remove_animations(id: ViewId) {
     let state = id.state();
     let mut state = state.borrow_mut();
-    let animations = &mut state.animations.stack;
     let mut request_style = false;
-    for anim in animations {
-        if anim.run_on_remove
-            && anim.state_kind() == AnimStateKind::PassInProgress
-            && !matches!(anim.repeat_mode, RepeatMode::LoopForever)
-        {
-            anim.start_mut();
-            request_style = true;
+    if let Some(anim_state) = &mut state.animation_state {
+        for anim in &mut anim_state.animations.stack {
+            if anim.run_on_remove
+                && anim.state_kind() == AnimStateKind::PassInProgress
+                && !matches!(anim.repeat_mode, RepeatMode::LoopForever)
+            {
+                anim.start_mut();
+                request_style = true;
+            }
         }
     }
     drop(state);
@@ -960,13 +1067,14 @@ fn stop_reset_remove_animations(id: ViewId) {
 fn animations_on_create(id: ViewId) {
     let state = id.state();
     let mut state = state.borrow_mut();
-    state.num_waiting_animations = 0;
-    let animations = &mut state.animations.stack;
     let mut request_style = false;
-    for anim in animations {
-        if anim.run_on_create && !matches!(anim.repeat_mode, RepeatMode::LoopForever) {
-            anim.start_mut();
-            request_style = true;
+    if let Some(anim_state) = &mut state.animation_state {
+        anim_state.num_waiting_animations = 0;
+        for anim in &mut anim_state.animations.stack {
+            if anim.run_on_create && !matches!(anim.repeat_mode, RepeatMode::LoopForever) {
+                anim.start_mut();
+                request_style = true;
+            }
         }
     }
     drop(state);

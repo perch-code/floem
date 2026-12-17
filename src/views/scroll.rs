@@ -28,9 +28,9 @@ use crate::{
     event::{Event, EventPropagation, Phase},
     prop, prop_extractor,
     style::{
-        Background, BorderBottomColor, BorderBottomLeftRadius, BorderBottomRightRadius,
-        BorderLeftColor, BorderRightColor, BorderTopColor, BorderTopLeftRadius,
-        BorderTopRightRadius, CustomStylable, CustomStyle, OverflowX, OverflowY, Style, StyleClass,
+        Background, BorderBottomLeftRadius, BorderBottomRightRadius, BorderRightColor,
+        BorderTopLeftRadius, BorderTopRightRadius, CompactOptionBrush, CompactProp, CustomStylable,
+        CustomStyle, OverflowX, OverflowY, Style, StyleClass,
     },
     style_class,
     unit::{Length, Pt},
@@ -91,7 +91,7 @@ struct ScrollHandle {
     box_tree: Rc<RefCell<BoxTree>>,
     axis: Axis,
     /// The initial pointer position when dragging started
-    style: ScrollTrackStyle,
+    style: ScrollHandleStyle,
     initial_offset: Vec2,
 }
 
@@ -306,7 +306,7 @@ impl ScrollHandle {
         );
 
         if edge_width > 0.0
-            && let Some(color) = self.style.border_color().right
+            && let Some(color) = self.style.border_right_color()
         {
             cx.stroke(
                 &rounded_rect,
@@ -323,7 +323,7 @@ struct ScrollTrack {
     handle_element_id: ElementId,
     box_tree: Rc<RefCell<BoxTree>>,
     axis: Axis,
-    style: ScrollTrackStyle,
+    style: ScrollTrackBgStyle,
 }
 
 impl ScrollTrack {
@@ -479,22 +479,19 @@ prop!(
 );
 
 prop_extractor! {
-    ScrollTrackStyle {
-        background: Background,
+    ScrollHandleStyle {
+        background: CompactProp<Background, CompactOptionBrush>,
         border_top_left_radius: BorderTopLeftRadius,
         border_top_right_radius: BorderTopRightRadius,
         border_bottom_left_radius: BorderBottomLeftRadius,
         border_bottom_right_radius: BorderBottomRightRadius,
-        border_left_color: BorderLeftColor,
-        border_top_color: BorderTopColor,
-        border_right_color: BorderRightColor,
-        border_bottom_color: BorderBottomColor,
+        border_right_color: CompactProp<BorderRightColor, CompactOptionBrush>,
         border: Border,
         rounded: Rounded,
     }
 }
 
-impl ScrollTrackStyle {
+impl ScrollHandleStyle {
     fn border_radius(&self) -> crate::style::BorderRadius {
         crate::style::BorderRadius {
             top_left: Some(self.border_top_left_radius()),
@@ -503,14 +500,11 @@ impl ScrollTrackStyle {
             bottom_right: Some(self.border_bottom_right_radius()),
         }
     }
+}
 
-    fn border_color(&self) -> crate::style::BorderColor {
-        crate::style::BorderColor {
-            left: self.border_left_color(),
-            top: self.border_top_color(),
-            right: self.border_right_color(),
-            bottom: self.border_bottom_color(),
-        }
+prop_extractor! {
+    ScrollTrackBgStyle {
+        background: CompactProp<Background, CompactOptionBrush>,
     }
 }
 

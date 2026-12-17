@@ -1827,6 +1827,10 @@ impl CursorInfo {
             self.hidden.set(false);
         }
 
+        let prev = self.blink_timer.get_untracked();
+        if prev != TimerToken::INVALID {
+            prev.cancel();
+        }
         self.blink_timer.set(TimerToken::INVALID);
 
         self.blink();

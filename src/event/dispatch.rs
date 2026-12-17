@@ -1016,8 +1016,7 @@ impl<'a> EventCx<'a> {
                     .owning_id()
                     .state()
                     .borrow()
-                    .disable_default_events
-                    .contains(key)
+                    .is_default_event_disabled(key)
                 {
                     continue;
                 }
@@ -1027,7 +1026,8 @@ impl<'a> EventCx<'a> {
                     .state()
                     .borrow()
                     .event_listeners
-                    .get(key)
+                    .as_ref()
+                    .and_then(|map| map.get(key))
                     .cloned();
                 if let Some(handlers) = handlers {
                     for (handler, config) in handlers {
@@ -1300,7 +1300,11 @@ impl RouteCx<'_, '_> {
         let view_state = hit.owning_id().state();
 
         if button == PointerButton::Secondary {
-            let context_menu = view_state.borrow().context_menu.clone();
+            let context_menu = view_state
+                .borrow()
+                .rare
+                .as_ref()
+                .and_then(|r| r.context_menu.clone());
             if let Some(menu) = context_menu {
                 let position = pbe.state.logical_point();
                 show_context_menu(menu(), Some(position));
@@ -1309,7 +1313,11 @@ impl RouteCx<'_, '_> {
         }
 
         if button == PointerButton::Primary {
-            let popout_menu = view_state.borrow().popout_menu.clone();
+            let popout_menu = view_state
+                .borrow()
+                .rare
+                .as_ref()
+                .and_then(|r| r.popout_menu.clone());
             if let Some(menu) = popout_menu {
                 let bounds = self
                     .gcx

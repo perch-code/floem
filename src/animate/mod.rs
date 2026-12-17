@@ -378,13 +378,13 @@ pub struct Animation {
     pub(crate) props_in_ext_progress: imbl::HashMap<StylePropRef, (KeyFrameProp, KeyFrameProp)>,
     pub(crate) cache: PropCache,
     /// This will fire at the start of each cycle of an animation.
-    pub(crate) on_start: Trigger,
+    pub(crate) on_start: Option<Trigger>,
     /// This trigger will fire at the completion of an animations duration.
     /// Animations are allowed to go on for longer than their duration, until the easing reports finished.
     /// When waiting for the completion of an animation (such as to remove a view), this trigger should be preferred.
-    pub(crate) on_visual_complete: Trigger,
+    pub(crate) on_visual_complete: Option<Trigger>,
     /// This trigger will fire at the total completion of an animation when the easing function of all props report finished.
-    pub(crate) on_complete: Trigger,
+    pub(crate) on_complete: Option<Trigger>,
     pub(crate) debug_description: Option<String>,
 }
 impl Default for Animation {
@@ -407,9 +407,9 @@ impl Default for Animation {
             cache: Default::default(),
             key_frames: imbl::HashMap::new(),
             props_in_ext_progress: imbl::HashMap::new(),
-            on_start: Trigger::new(),
-            on_complete: Trigger::new(),
-            on_visual_complete: Trigger::new(),
+            on_start: None,
+            on_complete: None,
+            on_visual_complete: None,
             debug_description: None,
         }
     }
@@ -550,21 +550,31 @@ impl Animation {
     }
 
     /// Provides access to the on create trigger by calling the closure in once and then returning self.
-    pub fn on_create(self, on_create: impl FnOnce(Trigger) + 'static) -> Self {
-        on_create(self.on_start);
+    pub fn on_create(mut self, on_create: impl FnOnce(Trigger) + 'static) -> Self {
+        let trigger = *self.on_start.get_or_insert_with(Trigger::new);
+        on_create(trigger);
         self
     }
 
     /// Provides access to the on visual complete trigger by calling the closure once and then returning self.
-    pub fn on_visual_complete(self, on_visual_complete: impl FnOnce(Trigger) + 'static) -> Self {
-        on_visual_complete(self.on_visual_complete);
+    pub fn on_visual_complete(
+        mut self,
+        on_visual_complete: impl FnOnce(Trigger) + 'static,
+    ) -> Self {
+        let trigger = *self.on_visual_complete.get_or_insert_with(Trigger::new);
+        on_visual_complete(trigger);
         self
     }
 
     /// Provides access to the on complete trigger by calling the closure once and then returning self.
-    pub fn on_complete(self, on_complete: impl FnOnce(Trigger) + 'static) -> Self {
-        on_complete(self.on_complete);
+    pub fn on_complete(mut self, on_complete: impl FnOnce(Trigger) + 'static) -> Self {
+        let trigger = *self.on_complete.get_or_insert_with(Trigger::new);
+        on_complete(trigger);
         self
+    }
+
+    pub(crate) fn on_visual_complete_trigger(&mut self) -> Trigger {
+        *self.on_visual_complete.get_or_insert_with(Trigger::new)
     }
 
     /// Set whether this animation should run when being created.
@@ -818,7 +828,9 @@ impl Animation {
         match &mut self.state {
             AnimState::Idle => {
                 self.start_mut();
-                self.on_start.notify();
+                if let Some(trigger) = self.on_start {
+                    trigger.notify();
+                }
             }
             AnimState::PassInProgress {
                 started_on,
@@ -845,7 +857,9 @@ impl Animation {
                             was_in_ext: false,
                         };
                     } else {
-                        self.on_visual_complete.notify();
+                        if let Some(trigger) = self.on_visual_complete {
+                            trigger.notify();
+                        }
                         self.state = AnimState::ExtMode {
                             started_on: *started_on,
                             elapsed: og_elapsed,
@@ -888,9 +902,11 @@ impl Animation {
                     if self.repeat_count >= times {
                         let was_reversing = self.reverse_once.is_rev();
                         self.reverse_once.set(false);
-                        self.on_complete.notify();
-                        if !*was_in_ext {
-                            self.on_visual_complete.notify();
+                        if let Some(trigger) = self.on_complete {
+                            trigger.notify();
+                        }
+                        if !*was_in_ext && let Some(trigger) = self.on_visual_complete {
+                            trigger.notify();
                         }
                         self.state = AnimState::Completed {
                             elapsed: Some(*elapsed),

@@ -200,7 +200,10 @@ pub use values::{
 
 pub use cache::{StyleCache, StyleCacheKey};
 
-pub(crate) use props::{RESPONSIVE_SELECTORS_INFO, STRUCTURAL_SELECTORS_INFO, style_key_selector};
+pub(crate) use props::{
+    CompactBoxShadows, CompactBrush, CompactOptionBrush, CompactProp, CompactStroke,
+    RESPONSIVE_SELECTORS_INFO, STRUCTURAL_SELECTORS_INFO, style_key_selector,
+};
 
 static NEXT_STYLE_MERGE_ID: AtomicU64 = AtomicU64::new(1);
 const MERGE_MIX_CONST: u64 = 0x9E3779B97F4A7C15;
@@ -1049,6 +1052,16 @@ impl Style {
     }
 
     #[inline]
+    pub(crate) fn might_contain_any_bloom(&self, mask: u128) -> bool {
+        (self.key_bloom & mask) != 0 || CONTEXT_OVERRIDE_DEPTH.get() != 0
+    }
+
+    #[inline]
+    pub(crate) fn is_trivially_empty(&self) -> bool {
+        self.map.is_empty() && self.inherited_context.is_none() && self.effect_context.is_none()
+    }
+
+    #[inline]
     pub(crate) fn has_transitions(&self) -> bool {
         self.has_transitions
     }
@@ -1059,6 +1072,7 @@ impl Style {
 
     pub(crate) fn with_inherited_context(mut self, inherited: &Style) -> Self {
         self.key_bloom |= inherited.key_bloom;
+        self.has_inherited |= inherited.has_inherited;
         if !inherited.map.is_empty() {
             self.merge_id = combine_merge_ids(self.merge_id, inherited.merge_id);
         }
@@ -1078,7 +1092,7 @@ impl Style {
                 let StyleKeyInfo::Prop(info) = k.info else {
                     continue;
                 };
-                to.insert_entry(*k, (info.resolve_inherited_any)(&**v, from));
+                to.insert_entry(*k, (info.resolve_inherited_any)(v, from));
                 to.has_inherited = true;
             }
             to.merge_id = combine_merge_ids(to.merge_id, from.merge_id);
@@ -1104,7 +1118,7 @@ impl Style {
                     let StyleKeyInfo::Prop(info) = k.info else {
                         continue;
                     };
-                    new_style.insert_entry(*k, (info.resolve_inherited_any)(&**v, from));
+                    new_style.insert_entry(*k, (info.resolve_inherited_any)(v, from));
                     new_style.has_inherited = true;
                 }
                 new_style.merge_id = combine_merge_ids(new_style.merge_id, from.merge_id);
@@ -1317,14 +1331,18 @@ impl Style {
         if !self.might_contain_key(P::key()) {
             return None;
         }
-        Self::get_prop_from_map::<P>(&self.map, self, true).or_else(|| {
-            if !P::prop_ref().info().inherited {
-                return None;
+        match Self::get_style_value_from_map::<P>(&self.map, self, true) {
+            Some(StyleValue::Val(v) | StyleValue::Animated(v)) => Some(v),
+            Some(StyleValue::Unset) => None,
+            Some(StyleValue::Base | StyleValue::Context(_)) | None => {
+                if !P::prop_ref().info().inherited {
+                    return None;
+                }
+                self.inherited_context
+                    .as_ref()
+                    .and_then(|map| Self::get_prop_from_map::<P>(map, self, false))
             }
-            self.inherited_context
-                .as_ref()
-                .and_then(|map| Self::get_prop_from_map::<P>(map, self, false))
-        })
+        }
     }
 
     pub(crate) fn get_prop_style_value<P: StyleProp>(&self) -> StyleValue<P::Type> {
@@ -1448,13 +1466,26 @@ impl Style {
     }
 
     pub(crate) fn inherited(&self) -> Style {
-        let mut new = Style::new();
-        if self.any_inherited() {
-            let inherited = self.map.iter().filter(|(p, _)| p.inherited());
-
-            new.apply_iter(inherited, None);
-            new.merge_id = combine_merge_ids(new.merge_id, self.merge_id);
+        if !self.any_inherited() {
+            return Style::new();
         }
+        // Fast path: when every key is already an inherited Prop (e.g. `StyleCx.inherited` /
+        // `style_cx`), share the underlying Rc without allocating a fresh FxHashMap.
+        if self
+            .map
+            .keys()
+            .all(|k| matches!(k.info, StyleKeyInfo::Prop(info) if info.inherited))
+        {
+            return self.clone();
+        }
+        let mut new = Style::new();
+        let inherited = self
+            .map
+            .iter()
+            .filter(|(p, _)| matches!(p.info, StyleKeyInfo::Prop(info) if info.inherited));
+
+        new.apply_iter(inherited, None);
+        new.merge_id = combine_merge_ids(new.merge_id, self.merge_id);
         new
     }
 
@@ -2483,10 +2514,10 @@ prop_extractor! {
 prop_extractor! {
     pub(crate) LayoutProps {
         // display is used here to just to properly trigger transitions on layout change. it is not transitioned here
-        pub border_left: BorderLeft,
-        pub border_top: BorderTop,
-        pub border_right: BorderRight,
-        pub border_bottom: BorderBottom,
+        pub border_left: CompactProp<BorderLeft, CompactStroke>,
+        pub border_top: CompactProp<BorderTop, CompactStroke>,
+        pub border_right: CompactProp<BorderRight, CompactStroke>,
+        pub border_bottom: CompactProp<BorderBottom, CompactStroke>,
 
         pub padding_left: PaddingLeft,
         pub padding_top: PaddingTop,
@@ -2542,22 +2573,9 @@ prop_extractor! {
 
         pub overflow_x: OverflowX,
         pub overflow_y: OverflowY,
-        pub border_top_left_radius: BorderTopLeftRadius,
-        pub border_top_right_radius: BorderTopRightRadius,
-        pub border_bottom_left_radius: BorderBottomLeftRadius,
-        pub border_bottom_right_radius: BorderBottomRightRadius,
     }
 }
 impl TransformProps {
-    pub fn border_radius(&self) -> BorderRadius {
-        BorderRadius {
-            top_left: Some(self.border_top_left_radius()),
-            top_right: Some(self.border_top_right_radius()),
-            bottom_left: Some(self.border_bottom_left_radius()),
-            bottom_right: Some(self.border_bottom_right_radius()),
-        }
-    }
-
     pub fn affine(&self, size: kurbo::Size, resolve_cx: &FontSizeCx) -> Affine {
         // Fast path for the >99% of views with no CSS transform (avoids resolving lengths/cloning).
         if self.translate_x.is_default()
@@ -2636,7 +2654,16 @@ impl TransformProps {
 
     pub fn clip_rect(
         &self,
+        local_rect: kurbo::Rect,
+        resolve_cx: &FontSizeCx,
+    ) -> Option<RoundedRect> {
+        self.clip_rect_with_radius(local_rect, BorderRadius::default(), resolve_cx)
+    }
+
+    pub fn clip_rect_with_radius(
+        &self,
         mut local_rect: kurbo::Rect,
+        border_radius: BorderRadius,
         resolve_cx: &FontSizeCx,
     ) -> Option<RoundedRect> {
         use Overflow::*;
@@ -2652,9 +2679,8 @@ impl TransformProps {
             return None;
         }
 
-        let border_radius = self
-            .border_radius()
-            .resolve_border_radii(local_rect.size().min_side(), resolve_cx);
+        let border_radius =
+            border_radius.resolve_border_radii(local_rect.size().min_side(), resolve_cx);
 
         // Extend to infinity on visible axes
         if overflow_x == Visible {
@@ -3970,8 +3996,11 @@ impl Style {
     }
 
     pub fn to_taffy_style(&self) -> TaffyStyle {
+        self.to_taffy_style_with_font_size_cx(self.font_size_cx())
+    }
+
+    pub(crate) fn to_taffy_style_with_font_size_cx(&self, font_size_cx: FontSizeCx) -> TaffyStyle {
         let style = self.builtin();
-        let font_size_cx = self.font_size_cx();
         TaffyStyle {
             display: style.display(),
             overflow: taffy::Point {

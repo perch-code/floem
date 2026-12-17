@@ -135,7 +135,7 @@ impl ViewId {
             .state()
             .try_borrow()
             .ok()
-            .map(|state| state.debug_name.iter().rev().cloned().collect::<Vec<_>>())
+            .map(|state| state.debug_name().iter().rev().cloned().collect::<Vec<_>>())
             .unwrap_or_default();
 
         let view_name = self
@@ -189,7 +189,7 @@ impl ViewId {
             // re-added to a different window
             s.root.remove(*self);
             // Remove from overlays if registered
-            s.overlays.remove(*self);
+            s.overlays.remove(self);
             // Only detach from surviving parent at the root of a removed subtree
             // (children of a doomed ancestor skip O(C^2) retain scans).
             if detach_from_parent
@@ -234,7 +234,7 @@ impl ViewId {
     #[expect(dead_code)] // Kept for API symmetry with register_overlay
     pub(crate) fn unregister_overlay(&self) {
         VIEW_STORAGE.with_borrow_mut(|s| {
-            s.overlays.remove(*self);
+            s.overlays.remove(self);
             if let Some(logical_parent_id) = s.parent.get(*self).and_then(|p| *p) {
                 let this_element_id = s.state(*self).borrow().element_id;
                 let parent_element_id = s.state(logical_parent_id).borrow().element_id;
@@ -290,7 +290,13 @@ impl ViewId {
         {
             let state = self.state();
             let mut state = state.borrow_mut();
-            state.transform = transform;
+            if transform == Affine::IDENTITY {
+                if let Some(rare) = &mut state.rare {
+                    rare.transform = transform;
+                }
+            } else {
+                state.rare_mut().transform = transform;
+            }
             state.box_props_dirty = true;
         }
         self.request_box_tree_update_for_view();
@@ -927,14 +933,14 @@ impl ViewId {
 
     /// Set the system context menu that should be shown when this view is right-clicked
     pub fn update_context_menu(&self, menu: impl Fn() -> Menu + 'static) {
-        self.state().borrow_mut().context_menu = Some(Rc::new(menu));
+        self.state().borrow_mut().rare_mut().context_menu = Some(Rc::new(menu));
     }
 
     /// Set the system popout menu that should be shown when this view is clicked
     ///
     /// Adds a primary-click context menu, which opens below the view.
     pub fn update_popout_menu(&self, menu: impl Fn() -> Menu + 'static) {
-        self.state().borrow_mut().popout_menu = Some(Rc::new(menu));
+        self.state().borrow_mut().rare_mut().popout_menu = Some(Rc::new(menu));
     }
 
     // =========================================================================
@@ -1012,7 +1018,11 @@ impl ViewId {
 
     pub(crate) fn update_animation(&self, offset: StackOffset<Animation>, animation: Animation) {
         let state = self.state();
-        state.borrow_mut().animations.set(offset, animation);
+        state
+            .borrow_mut()
+            .animation_state_mut()
+            .animations
+            .set(offset, animation);
         self.request_style(StyleReason::animation());
     }
 
@@ -1024,6 +1034,7 @@ impl ViewId {
         let view_state = self.state();
         view_state
             .borrow_mut()
+            .animation_state_mut()
             .animations
             .update(offset, move |anim| anim.transition(command));
         self.request_style(StyleReason::animation());
@@ -1114,7 +1125,13 @@ impl ViewId {
     ///
     /// This will be overridden by any cursor set by view styles and will be overriden by cursors set on visual ids.
     pub fn set_cursor(&self, cursor: Option<crate::style::CursorStyle>) {
-        self.state().borrow_mut().user_cursor = cursor;
+        let state = self.state();
+        let mut state = state.borrow_mut();
+        if cursor.is_some() {
+            state.rare_mut().user_cursor = cursor;
+        } else if let Some(rare) = &mut state.rare {
+            rare.user_cursor = None;
+        }
     }
 
     /// Disables the default view behavior for the specified event.
@@ -1123,16 +1140,16 @@ impl ViewId {
     pub fn disable_default_event(&self, event: EventListenerKey) {
         self.state()
             .borrow_mut()
+            .rare_mut()
             .disable_default_events
             .insert(event);
     }
 
     /// Re-enables the default view behavior for a previously disabled event.
     pub fn remove_disable_default_event(&self, event: EventListenerKey) {
-        self.state()
-            .borrow_mut()
-            .disable_default_events
-            .remove(&event);
+        if let Some(rare) = &mut self.state().borrow_mut().rare {
+            rare.disable_default_events.remove(&event);
+        }
     }
 
     /// Alter the visibility of the current window the view represented by this ID
@@ -1210,12 +1227,14 @@ impl ViewId {
     /// Set the custom style parent to make it so that a view will pull it's style context from a different parent.
     /// This is useful for overlays that are children of the window root but should pull their style cx from the creating view
     pub fn set_style_parent(&self, parent_id: ViewId) {
-        self.state().borrow_mut().style_cx_parent = Some(parent_id);
+        self.state().borrow_mut().rare_mut().style_cx_parent = Some(parent_id);
     }
 
     /// Clear the custom style parent
     pub fn clear_style_parent(&self) {
-        self.state().borrow_mut().style_cx_parent = None;
+        if let Some(rare) = &mut self.state().borrow_mut().rare {
+            rare.style_cx_parent = None;
+        }
     }
 
     /// Set the children scope for reactive children.
@@ -1223,14 +1242,18 @@ impl ViewId {
     /// This stores the scope used by `ParentView::derived_children` so that
     /// when children are updated, the old scope can be properly disposed.
     pub fn set_children_scope(&self, scope: Scope) {
-        self.state().borrow_mut().children_scope = Some(scope);
+        self.state().borrow_mut().rare_mut().children_scope = Some(scope);
     }
 
     /// Take and dispose the children scope, returning the old scope if it existed.
     ///
     /// This is called when reactive children are updated to clean up the old scope.
     pub fn take_children_scope(&self) -> Option<Scope> {
-        self.state().borrow_mut().children_scope.take()
+        self.state()
+            .borrow_mut()
+            .rare
+            .as_mut()
+            .and_then(|r| r.children_scope.take())
     }
 
     /// Set the keyed children state for reactive keyed children.
@@ -1238,14 +1261,18 @@ impl ViewId {
     /// This stores the children and their scopes used by `ParentView::keyed_children`.
     /// Each child has its own scope that gets disposed when the child is removed.
     pub fn set_keyed_children(&self, children: Vec<(ViewId, Scope)>) {
-        self.state().borrow_mut().keyed_children = Some(children);
+        self.state().borrow_mut().rare_mut().keyed_children = Some(children);
     }
 
     /// Take the keyed children state, returning it if it existed.
     ///
     /// This is called when keyed children are updated to apply diffs.
     pub fn take_keyed_children(&self) -> Option<Vec<(ViewId, Scope)>> {
-        self.state().borrow_mut().keyed_children.take()
+        self.state()
+            .borrow_mut()
+            .rare
+            .as_mut()
+            .and_then(|r| r.keyed_children.take())
     }
 
     /// Set the scope for this view.
@@ -1257,12 +1284,12 @@ impl ViewId {
     /// The scope hierarchy is kept in sync with the view hierarchy, so when
     /// a parent scope is disposed, all child scopes are also disposed.
     pub fn set_scope(&self, scope: Scope) {
-        self.state().borrow_mut().scope = Some(scope);
+        self.state().borrow_mut().rare_mut().scope = Some(scope);
     }
 
     /// Get the scope for this view, if one was set.
     pub fn scope(&self) -> Option<Scope> {
-        self.state().borrow().scope
+        self.state().borrow().rare.as_ref().and_then(|r| r.scope)
     }
 
     /// Find the nearest ancestor (including self) that has a scope.
@@ -1584,7 +1611,7 @@ fn box_tree_parent_element_id_for_child(
     logical_parent_id: ViewId,
     child_id: ViewId,
 ) -> ElementId {
-    if storage.overlays.contains_key(child_id) {
+    if !storage.overlays.is_empty() && storage.overlays.contains_key(&child_id) {
         let root_id = *storage
             .root
             .get(child_id)

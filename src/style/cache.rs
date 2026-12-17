@@ -220,7 +220,7 @@ struct CacheBucket {
 impl CacheBucket {
     fn new() -> Self {
         Self {
-            entries: Vec::with_capacity(2),
+            entries: Vec::with_capacity(1),
         }
     }
 
@@ -443,9 +443,25 @@ impl StyleCache {
         self.total_entries == 0
     }
 
-    /// Prune the cache using LRU eviction.
+    /// Prune the cache, dropping entries with dead class-context pins first and then
+    /// evicting least-recently-used entries down to `PRUNE_TARGET`.
     fn prune(&mut self) {
-        // Collect all entries with their access times
+        let mut removed = 0usize;
+        self.cache.retain(|key, bucket| {
+            if key._class_context_pin.strong_count() == 0 {
+                removed += bucket.entries.len();
+                self.stats.evictions += bucket.entries.len() as u64;
+                false
+            } else {
+                true
+            }
+        });
+        self.total_entries = self.total_entries.saturating_sub(removed);
+        if self.total_entries <= PRUNE_TARGET {
+            return;
+        }
+
+        // Collect remaining entries with their access times
         let mut all_entries: Vec<(StyleCacheKey, usize, u64)> = Vec::new();
         for (key, bucket) in &self.cache {
             for (idx, entry) in bucket.entries.iter().enumerate() {
@@ -458,7 +474,7 @@ impl StyleCache {
 
         // Remove entries until we hit the target
         let to_remove = self.total_entries.saturating_sub(PRUNE_TARGET);
-        let mut removed = 0;
+        let mut lru_removed = 0;
 
         for (key, _, _) in all_entries.into_iter().take(to_remove) {
             if let Some(bucket) = self.cache.get_mut(&key)
@@ -474,13 +490,13 @@ impl StyleCache {
 
                 if let Some(idx) = oldest_idx {
                     bucket.entries.remove(idx);
-                    removed += 1;
+                    lru_removed += 1;
                     self.stats.evictions += 1;
                 }
             }
         }
 
-        self.total_entries = self.total_entries.saturating_sub(removed);
+        self.total_entries = self.total_entries.saturating_sub(lru_removed);
 
         // Remove empty buckets
         self.cache.retain(|_, bucket| !bucket.is_empty());

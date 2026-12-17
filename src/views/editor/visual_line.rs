@@ -137,6 +137,11 @@ impl ConfigId {
     }
 }
 
+/// Maximum cached shaped `TextLayoutLine`s retained per font size before evicting
+/// lines furthest from the most recently accessed line.
+const MAX_CACHED_LAYOUT_LINES: usize = 512;
+const EVICT_TARGET_LAYOUT_LINES: usize = 384;
+
 #[derive(Default)]
 pub struct TextLayoutCache {
     /// The id of the last config so that we can clear when the config changes
@@ -146,17 +151,19 @@ pub struct TextLayoutCache {
     cache_rev: u64,
     /// (Font Size -> (Buffer Line Number -> Text Layout))
     ///
-    /// Different font-sizes are cached separately, which is useful for features like code lens
-    /// where the font-size can rapidly change.
-    ///
-    /// It would also be useful for a prospective minimap feature.
+    /// Bounded per font size so scrolling large files does not retain shaped
+    /// Parley layouts for every line ever viewed.
     pub layouts: Layouts,
+    /// Compact visual-line counts for wrapped lines (`line_count > 1`) so
+    /// scroll heights and visual-line navigation stay exact after layout eviction.
+    wrapped_line_counts: rustc_hash::FxHashMap<(usize, usize), u32>,
     /// The maximum width seen so far, used to determine if we need to show horizontal scrollbar
     pub max_width: f64,
 }
 impl TextLayoutCache {
     pub fn clear(&mut self, cache_rev: u64, config_id: Option<ConfigId>) {
         self.layouts.clear();
+        self.wrapped_line_counts.clear();
         if let Some(config_id) = config_id {
             self.config_id = config_id;
         }
@@ -169,6 +176,7 @@ impl TextLayoutCache {
     /// Ex: Wrapping width changed, which does not change what the document holds.
     pub fn clear_unchanged(&mut self) {
         self.layouts.clear();
+        self.wrapped_line_counts.clear();
         self.max_width = 0.0;
     }
 
@@ -180,6 +188,36 @@ impl TextLayoutCache {
         self.layouts
             .get_mut(&font_size)
             .and_then(|c| c.get_mut(&line))
+    }
+
+    /// Returns the known visual line count for `(font_size, line)` from either
+    /// a live cached layout or the compact wrapped-line table.
+    pub fn cached_line_count(&self, font_size: usize, line: usize) -> Option<usize> {
+        if let Some(layout) = self.get(font_size, line) {
+            Some(layout.line_count())
+        } else {
+            self.wrapped_line_counts
+                .get(&(font_size, line))
+                .map(|&c| c as usize)
+        }
+    }
+
+    fn evict_if_needed(&mut self, font_size: usize, anchor_line: usize) {
+        let Some(font_layouts) = self.layouts.get_mut(&font_size) else {
+            return;
+        };
+        if font_layouts.len() <= MAX_CACHED_LAYOUT_LINES {
+            return;
+        }
+        let mut by_distance: Vec<(usize, usize)> = font_layouts
+            .keys()
+            .map(|&line| (line.abs_diff(anchor_line), line))
+            .collect();
+        let drop_count = font_layouts.len().saturating_sub(EVICT_TARGET_LAYOUT_LINES);
+        by_distance.select_nth_unstable_by(drop_count, |a, b| b.0.cmp(&a.0));
+        for &(_, line) in &by_distance[..drop_count] {
+            font_layouts.remove(&line);
+        }
     }
 
     /// Get the `(start, end)` columns of the `line` and `line_index`
@@ -396,12 +434,7 @@ impl Lines {
                 let layouts = self.text_layouts.borrow();
                 for i in 0..hard_line_count {
                     let font_size = self.font_size(i);
-                    if let Some(text_layout) = layouts.get(font_size, i) {
-                        let line_count = text_layout.line_count();
-                        soft_line_count += line_count;
-                    } else {
-                        soft_line_count += 1;
-                    }
+                    soft_line_count += layouts.cached_line_count(font_size, i).unwrap_or(1);
                 }
 
                 soft_line_count
@@ -427,9 +460,7 @@ impl Lines {
         let layouts = self.text_layouts.borrow();
         let font_size = self.font_size(last_line);
 
-        if let Some(layout) = layouts.get(font_size, last_line) {
-            let line_count = layout.line_count();
-
+        if let Some(line_count) = layouts.cached_line_count(font_size, last_line) {
             RVLine::new(last_line, line_count - 1)
         } else {
             RVLine::new(last_line, 0)
@@ -960,22 +991,22 @@ fn get_init_text_layout(
     // If there isn't an entry then we actually have to create it
     if !cache_exists {
         let text_layout = text_prov.new_text_layout(line, font_size, wrap);
+        let line_count = text_layout.line_count();
+        let already_recorded = text_layouts
+            .borrow()
+            .wrapped_line_counts
+            .contains_key(&(font_size, line));
 
-        // Update last vline
-        if let Some(vline) = last_vline.get() {
+        // Update last vline only if this wrapped line wasn't already counted prior to eviction.
+        if !already_recorded && let Some(vline) = last_vline.get() {
             let last_line = text_prov.rope_text().last_line();
             if line <= last_line {
-                // We can get rid of the old line count and add our new count.
-                // This lets us typically avoid having to calculate the last visual line.
                 let vline = vline.get();
-                let new_vline = vline + (text_layout.line_count() - 1);
+                let new_vline = vline + (line_count - 1);
 
                 last_vline.set(Some(VLine(new_vline)));
             }
-            // If the line is past the end of the file, then we don't need to update the last
-            // visual line. It is garbage.
         }
-        // Otherwise last vline was already None.
 
         {
             // Add the text layout to the cache.
@@ -984,14 +1015,20 @@ fn get_init_text_layout(
             if width > cache.max_width {
                 cache.max_width = width;
             }
+            if line_count > 1 {
+                cache
+                    .wrapped_line_counts
+                    .insert((font_size, line), line_count as u32);
+            }
             cache
                 .layouts
                 .get_mut(&font_size)
                 .unwrap()
                 .insert(line, text_layout);
+            cache.evict_if_needed(font_size, line);
         }
 
-        if let Some(layout_event) = layout_event {
+        if !already_recorded && let Some(layout_event) = layout_event {
             layout_event.send(LayoutEvent::CreatedLayout { font_size, line });
         }
     }
@@ -1187,15 +1224,7 @@ fn find_vline_of_line_backwards(
 
     for cur_line in line..s_line {
         let font_size = lines.font_size(cur_line);
-
-        let Some(text_layout) = layouts.get(font_size, cur_line) else {
-            // no text layout, so its just a normal line
-            cur_vline -= 1;
-            continue;
-        };
-
-        let line_count = text_layout.line_count();
-
+        let line_count = layouts.cached_line_count(font_size, cur_line).unwrap_or(1);
         cur_vline -= line_count;
     }
 
@@ -1219,14 +1248,7 @@ fn find_vline_of_line_forwards(
 
     for cur_line in s_line..line {
         let font_size = lines.font_size(cur_line);
-
-        let Some(text_layout) = layouts.get(font_size, cur_line) else {
-            // no text layout, so its just a normal line
-            cur_vline += 1;
-            continue;
-        };
-
-        let line_count = text_layout.line_count();
+        let line_count = layouts.cached_line_count(font_size, cur_line).unwrap_or(1);
         cur_vline += line_count;
     }
 
@@ -1300,15 +1322,20 @@ fn find_vline_init_info_forward(
     let layouts = lines.text_layouts.borrow();
     while cur_vline < vline.get() {
         let font_size = lines.font_size(cur_line);
-        let line_count = if let Some(text_layout) = layouts.get(font_size, cur_line) {
-            let line_count = text_layout.line_count();
-
+        let line_count = if let Some(line_count) = layouts.cached_line_count(font_size, cur_line) {
             // We can then check if the visual line is in this intervening range.
             if cur_vline + line_count > vline.get() {
-                // We found the line that contains the visual line.
-                // We can now find the offset of the visual line within the line.
                 let line_index = vline.get() - cur_vline;
-                // TODO: is it fine to unwrap here?
+                let text_layout = if let Some(tl) = layouts.get(font_size, cur_line).cloned() {
+                    tl
+                } else {
+                    drop(layouts);
+                    let (cache_rev, config_id) = {
+                        let c = lines.text_layouts.borrow();
+                        (c.cache_rev, c.config_id)
+                    };
+                    lines.get_init_text_layout(cache_rev, config_id, text_prov, cur_line, false)
+                };
                 let col = text_layout.start_layout_cols().nth(line_index).unwrap_or(0);
                 let col = text_prov.before_phantom_col(cur_line, col);
 
@@ -1319,9 +1346,6 @@ fn find_vline_init_info_forward(
             // The visual line is not in this line, so we have to keep looking.
             line_count
         } else {
-            // There was no text layout so we only have to consider the line breaks in this line.
-            // Which, since we don't handle phantom text, is just one.
-
             1
         };
 
@@ -1416,17 +1440,32 @@ fn find_vline_init_info_backward(
             // The target is on this line, so we can just search for it
             Ordering::Less => {
                 let font_size = lines.font_size(prev_line);
-                let layouts = lines.text_layouts.borrow();
-                if let Some(text_layout) = layouts.get(font_size, prev_line) {
+                let cached = {
+                    let layouts = lines.text_layouts.borrow();
+                    (
+                        layouts.get(font_size, prev_line).cloned(),
+                        layouts.cached_line_count(font_size, prev_line),
+                    )
+                };
+                if let Some(text_layout) = cached.0 {
                     return vline_init_info_b(
                         text_prov,
-                        text_layout,
+                        &text_layout,
+                        RVLine::new(prev_line, vline.get() - prev_vline.get()),
+                    );
+                } else if cached.1.is_some_and(|c| c > 1) {
+                    let (cache_rev, config_id) = {
+                        let c = lines.text_layouts.borrow();
+                        (c.cache_rev, c.config_id)
+                    };
+                    let text_layout = lines
+                        .get_init_text_layout(cache_rev, config_id, text_prov, prev_line, false);
+                    return vline_init_info_b(
+                        text_prov,
+                        &text_layout,
                         RVLine::new(prev_line, vline.get() - prev_vline.get()),
                     );
                 } else {
-                    // There was no text layout so we only have to consider the line breaks in this line.
-                    // Which, since we don't handle phantom text, is just one.
-
                     let base_offset = text_prov.rope_text().offset_of_line(prev_line);
                     return Some((base_offset, RVLine::new(prev_line, 0)));
                 }
@@ -1450,14 +1489,8 @@ fn prev_line_start(lines: &Lines, vline: VLine, line: usize) -> Option<(VLine, u
 
     let prev_line = line - 1;
     let font_size = lines.font_size(line);
-    if let Some(layout) = layouts.get(font_size, prev_line) {
-        let line_count = layout.line_count();
-        let prev_vline = vline.get() - line_count;
-        Some((VLine(prev_vline), prev_line))
-    } else {
-        // There's no layout for the previous line which makes this easy
-        Some((VLine(vline.get() - 1), prev_line))
-    }
+    let line_count = layouts.cached_line_count(font_size, prev_line).unwrap_or(1);
+    Some((VLine(vline.get() - line_count), prev_line))
 }
 
 fn vline_init_info_b(

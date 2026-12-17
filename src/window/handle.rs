@@ -727,8 +727,8 @@ impl WindowHandle {
                 let (old_layout, element_id) = {
                     let state = id.state();
                     let mut state = state.borrow_mut();
-                    let old: Option<LayoutChanged> = state.layout;
-                    state.layout = Some(new_layout);
+                    let old: Option<LayoutChanged> = state.rare.as_ref().and_then(|r| r.layout);
+                    state.rare_mut().layout = Some(new_layout);
                     let element_id = state.element_id;
                     (old, element_id)
                 };
@@ -788,8 +788,8 @@ impl WindowHandle {
             let old_visual = {
                 let state = id.state();
                 let mut state = state.borrow_mut();
-                let old = state.visual_change;
-                state.visual_change = Some(new_visual);
+                let old = state.rare.as_ref().and_then(|r| r.visual_change);
+                state.rare_mut().visual_change = Some(new_visual);
                 old
             };
 
@@ -1246,8 +1246,10 @@ impl WindowHandle {
                 UPDATE_MESSAGES.with_borrow_mut(|msgs| {
                     // We need to retain any messages which are for a view that either belongs
                     // to a different window, or which does not yet have a root
-                    let removed_central_msgs =
-                        std::mem::replace(central_msgs, Vec::with_capacity(central_msgs.len()));
+                    let removed_central_msgs = std::mem::replace(
+                        central_msgs,
+                        Vec::with_capacity(central_msgs.len().min(1024)),
+                    );
                     for (id, msg) in removed_central_msgs {
                         if let Some(root) = id.try_root() {
                             let msgs = msgs.entry(root).or_default();
@@ -1262,10 +1264,10 @@ impl WindowHandle {
             if !central_msgs.borrow().is_empty() {
                 DEFERRED_UPDATE_MESSAGES.with(|msgs| {
                     let mut msgs = msgs.borrow_mut();
-                    let removed_central_msgs = std::mem::replace(
-                        &mut *central_msgs.borrow_mut(),
-                        Vec::with_capacity(msgs.len()),
-                    );
+                    let mut central_mut = central_msgs.borrow_mut();
+                    let next_cap = central_mut.len().min(1024);
+                    let removed_central_msgs =
+                        std::mem::replace(&mut *central_mut, Vec::with_capacity(next_cap));
                     for (id, msg) in removed_central_msgs {
                         if let Some(root) = id.try_root() {
                             let msgs = msgs.entry(root).or_default();
@@ -1488,23 +1490,32 @@ impl WindowHandle {
                             continue;
                         }
                         cx.window_state.listeners.entry(key).or_default().push(id);
-                        id.state().borrow_mut().registered_listener_keys.push(key);
+                        id.state()
+                            .borrow_mut()
+                            .rare_mut()
+                            .registered_listener_keys
+                            .push(key);
                     }
                     UpdateMessage::RemoveListener(key, id) => {
                         if let Some(ids) = cx.window_state.listeners.get_mut(&key) {
                             ids.retain(|v| *v != id);
                         }
-                        if let Ok(mut state) = id.state().try_borrow_mut() {
-                            state.registered_listener_keys.retain(|k| *k != key);
+                        if let Ok(mut state) = id.state().try_borrow_mut()
+                            && let Some(rare) = &mut state.rare
+                        {
+                            rare.registered_listener_keys.retain(|k| *k != key);
                         }
                     }
                     UpdateMessage::WindowVisible(visible) => {
                         self.window.set_visible(visible);
                     }
                     UpdateMessage::ViewTransitionAnimComplete(id) => {
-                        let num_waiting =
-                            id.state().borrow().num_waiting_animations.saturating_sub(1);
-                        id.state().borrow_mut().num_waiting_animations = num_waiting;
+                        let state = id.state();
+                        let mut state = state.borrow_mut();
+                        if let Some(anim) = &mut state.animation_state {
+                            anim.num_waiting_animations =
+                                anim.num_waiting_animations.saturating_sub(1);
+                        }
                     }
                     UpdateMessage::SetTheme(theme) => {
                         self.set_theme(theme, false);
@@ -1692,6 +1703,14 @@ impl WindowHandle {
     pub(crate) fn destroy(&mut self) {
         self.event(Event::Window(WindowEvent::Closed));
         self.scope.dispose();
+        self.window_state.remove_view(self.id);
+        UPDATE_MESSAGES.with_borrow_mut(|msgs| {
+            msgs.remove(&self.id);
+        });
+        DEFERRED_UPDATE_MESSAGES.with_borrow_mut(|msgs| {
+            msgs.remove(&self.id);
+        });
+        clear_hit_test_cache();
         remove_window_id_mapping(&self.id, &self.window_id);
     }
 
