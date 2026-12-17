@@ -4,9 +4,9 @@ use std::{
 };
 
 use parking_lot::Mutex;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 
-use crate::id::Id;
+use crate::id::{Id, IdSet};
 
 pub(crate) static SYNC_RUNTIME: LazyLock<SyncRuntime> = LazyLock::new(SyncRuntime::new);
 
@@ -16,16 +16,12 @@ pub(crate) static SYNC_RUNTIME: LazyLock<SyncRuntime> = LazyLock::new(SyncRuntim
 pub(crate) struct SyncSignal {
     pub(crate) id: Id,
     pub(crate) value: Arc<dyn Any + Send + Sync>,
-    pub(crate) subscribers: Arc<Mutex<FxHashSet<Id>>>,
+    pub(crate) subscribers: Arc<Mutex<IdSet>>,
 }
 
 impl From<SyncSignal> for crate::signal::SignalState {
     fn from(sync: SyncSignal) -> Self {
-        crate::signal::SignalState {
-            id: sync.id,
-            value: crate::signal::SignalValue::Sync(sync.value),
-            subscribers: sync.subscribers,
-        }
+        crate::signal::SignalState::Sync(Box::new(sync))
     }
 }
 

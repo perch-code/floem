@@ -5,12 +5,10 @@ use std::{
     rc::Rc,
 };
 
-use rustc_hash::FxHashSet;
-
 use crate::{
     SignalGet, SignalWith,
     effect::{EffectPriority, EffectTrait, observer_clean_up},
-    id::Id,
+    id::{Id, IdSet},
     read::SignalTrack,
     runtime::{RUNTIME, Runtime},
     scope::Scope,
@@ -151,8 +149,8 @@ impl<T: PartialEq + 'static> Memo<T> {
         RUNTIME.with(|runtime| runtime.register_effect(&effect));
 
         let initial = state.compute_initial();
-        let (getter, setter) = RwSignal::new_split(initial);
-        state.set_signal(getter, setter);
+        let (getter, _setter) = RwSignal::new_split(initial);
+        state.set_signal_id(getter.id);
         state.mark_clean();
 
         Memo { getter, memo_id }
@@ -176,10 +174,9 @@ type ComputeFn<T> = Box<dyn Fn(Option<&T>) -> T>;
 struct MemoState<T: PartialEq + 'static> {
     id: Id,
     compute: ComputeFn<T>,
-    getter: RefCell<Option<ReadSignal<T>>>,
-    setter: RefCell<Option<WriteSignal<T>>>,
+    signal_id: Cell<Option<Id>>,
     dirty: Cell<bool>,
-    observers: RefCell<FxHashSet<Id>>,
+    observers: RefCell<IdSet>,
     _phantom: PhantomData<T>,
 }
 
@@ -188,10 +185,9 @@ impl<T: PartialEq + 'static> MemoState<T> {
         Self {
             id,
             compute: Box::new(compute),
-            getter: RefCell::new(None),
-            setter: RefCell::new(None),
+            signal_id: Cell::new(None),
             dirty: Cell::new(true),
-            observers: RefCell::new(FxHashSet::default()),
+            observers: RefCell::new(IdSet::default()),
             _phantom: PhantomData,
         }
     }
@@ -210,9 +206,8 @@ impl<T: PartialEq + 'static> MemoState<T> {
         value
     }
 
-    fn set_signal(&self, getter: ReadSignal<T>, setter: WriteSignal<T>) {
-        self.getter.replace(Some(getter));
-        self.setter.replace(Some(setter));
+    fn set_signal_id(&self, signal_id: Id) {
+        self.signal_id.set(Some(signal_id));
     }
 
     fn mark_clean(&self) {
@@ -227,12 +222,12 @@ impl<T: PartialEq + 'static> MemoState<T> {
     }
 
     fn recompute(&self) {
-        let getter = self
-            .getter
-            .borrow()
-            .as_ref()
-            .copied()
-            .expect("memo getter set");
+        let signal_id = self.signal_id.get().expect("memo signal set");
+        let getter: ReadSignal<T> = ReadSignal {
+            id: signal_id,
+            ty: PhantomData,
+            st: PhantomData,
+        };
         Runtime::assert_ui_thread();
         let effect = RUNTIME
             .with(|runtime| runtime.get_effect(self.id))
@@ -255,7 +250,12 @@ impl<T: PartialEq + 'static> MemoState<T> {
         });
         RUNTIME.with(|runtime| *runtime.current_effect.borrow_mut() = prev_effect);
 
-        if changed && let Some(setter) = self.setter.borrow().as_ref() {
+        if changed {
+            let setter: WriteSignal<T> = WriteSignal {
+                id: signal_id,
+                ty: PhantomData,
+                st: PhantomData,
+            };
             setter.set(new_value);
         }
 
@@ -292,7 +292,7 @@ where
         self.observers.borrow_mut().insert(id);
     }
 
-    fn clear_observers(&self) -> FxHashSet<Id> {
+    fn clear_observers(&self) -> IdSet {
         std::mem::take(&mut *self.observers.borrow_mut())
     }
 

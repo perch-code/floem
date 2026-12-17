@@ -5,7 +5,7 @@ use parking_lot::{Mutex, MutexGuard};
 use crate::{
     id::Id,
     runtime::Runtime,
-    signal::{SignalValue, TrackedRef, TrackedRefCell},
+    signal::{LocalSignal, TrackedRef},
 };
 
 pub struct SyncReadRef<'a, T> {
@@ -14,7 +14,7 @@ pub struct SyncReadRef<'a, T> {
 }
 
 pub struct LocalReadRef<'a, T> {
-    _handle: Rc<TrackedRefCell<T>>,
+    _handle: Rc<LocalSignal<T>>,
     pub(crate) guard: TrackedRef<'a, T>,
 }
 
@@ -60,8 +60,8 @@ impl<'a, T> SyncReadRef<'a, T> {
 }
 
 impl<'a, T> LocalReadRef<'a, T> {
-    pub(crate) fn new(handle: Rc<TrackedRefCell<T>>) -> Self {
-        let guard = handle.borrow();
+    pub(crate) fn new(handle: Rc<LocalSignal<T>>) -> Self {
+        let guard = handle.value.borrow();
         // The Rc keeps the data alive for the lifetime of the guard.
         let guard = unsafe { std::mem::transmute::<TrackedRef<'_, T>, TrackedRef<'a, T>>(guard) };
         Self {
@@ -95,7 +95,7 @@ pub trait SignalGet<T: Clone> {
         T: 'static,
     {
         self.id().signal().map(|signal| {
-            if matches!(signal.value, SignalValue::Local(_)) {
+            if signal.is_local() {
                 Runtime::assert_ui_thread();
             }
             signal.get()
@@ -108,7 +108,7 @@ pub trait SignalGet<T: Clone> {
         T: 'static,
     {
         self.id().signal().map(|signal| {
-            if matches!(signal.value, SignalValue::Local(_)) {
+            if signal.is_local() {
                 Runtime::assert_ui_thread();
             }
             signal.get_untracked()
@@ -123,7 +123,7 @@ pub trait SignalTrack<T> {
     #[cfg_attr(debug_assertions, track_caller)]
     fn track(&self) {
         let signal = self.id().signal().unwrap();
-        if matches!(signal.value, SignalValue::Local(_)) {
+        if signal.is_local() {
             Runtime::assert_ui_thread();
         }
         signal.subscribe();
@@ -134,7 +134,7 @@ pub trait SignalTrack<T> {
     #[cfg_attr(debug_assertions, track_caller)]
     fn try_track(&self) {
         if let Some(signal) = self.id().signal() {
-            if matches!(signal.value, SignalValue::Local(_)) {
+            if signal.is_local() {
                 Runtime::assert_ui_thread();
             }
             signal.subscribe();
@@ -152,7 +152,7 @@ pub trait SignalWith<T> {
         T: 'static,
     {
         let signal = self.id().signal().unwrap();
-        if matches!(signal.value, SignalValue::Local(_)) {
+        if signal.is_local() {
             Runtime::assert_ui_thread();
         }
         signal.with(f)
@@ -164,7 +164,7 @@ pub trait SignalWith<T> {
         T: 'static,
     {
         let signal = self.id().signal().unwrap();
-        if matches!(signal.value, SignalValue::Local(_)) {
+        if signal.is_local() {
             Runtime::assert_ui_thread();
         }
         signal.with_untracked(f)
@@ -176,7 +176,7 @@ pub trait SignalWith<T> {
         T: 'static,
     {
         if let Some(signal) = self.id().signal() {
-            if matches!(signal.value, SignalValue::Local(_)) {
+            if signal.is_local() {
                 Runtime::assert_ui_thread();
             }
             signal.with(|v| f(Some(v)))
@@ -190,7 +190,7 @@ pub trait SignalWith<T> {
         T: 'static,
     {
         if let Some(signal) = self.id().signal() {
-            if matches!(signal.value, SignalValue::Local(_)) {
+            if signal.is_local() {
                 Runtime::assert_ui_thread();
             }
             signal.with_untracked(|v| f(Some(v)))

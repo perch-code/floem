@@ -6,7 +6,7 @@ use std::{
 
 use parking_lot::{Mutex, MutexGuard};
 
-use crate::{id::Id, signal::TrackedRefCell};
+use crate::{id::Id, signal::LocalSignal};
 
 pub struct SyncWriteRef<'a, T> {
     id: Id,
@@ -16,7 +16,7 @@ pub struct SyncWriteRef<'a, T> {
 
 pub struct LocalWriteRef<'a, T> {
     id: Id,
-    _handle: Rc<TrackedRefCell<T>>,
+    _handle: Rc<LocalSignal<T>>,
     pub(crate) guard: Option<crate::signal::TrackedRefMut<'a, T>>,
 }
 
@@ -49,8 +49,8 @@ impl<'a, T> Drop for SyncWriteRef<'a, T> {
 }
 
 impl<'a, T> LocalWriteRef<'a, T> {
-    pub(crate) fn new(id: Id, handle: Rc<TrackedRefCell<T>>) -> Self {
-        let guard = handle.borrow_mut();
+    pub(crate) fn new(id: Id, handle: Rc<LocalSignal<T>>) -> Self {
+        let guard = handle.value.borrow_mut();
         let guard = unsafe {
             std::mem::transmute::<
                 crate::signal::TrackedRefMut<'_, T>,

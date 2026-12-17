@@ -6,10 +6,8 @@ use std::{
     rc::Rc,
 };
 
-use rustc_hash::FxHashSet;
-
 use crate::{
-    id::Id,
+    id::{Id, IdSet},
     runtime::{RUNTIME, Runtime},
     scope::Scope,
 };
@@ -25,7 +23,7 @@ pub trait EffectTrait: Any {
     fn id(&self) -> Id;
     fn run(&self) -> bool;
     fn add_observer(&self, id: Id);
-    fn clear_observers(&self) -> FxHashSet<Id>;
+    fn clear_observers(&self) -> IdSet;
     fn has_observers(&self) -> bool {
         true
     }
@@ -44,7 +42,7 @@ where
     id: Id,
     f: F,
     value: RefCell<Option<T>>,
-    observers: RefCell<FxHashSet<Id>>,
+    observers: RefCell<IdSet>,
     ts: PhantomData<()>,
 }
 
@@ -95,7 +93,7 @@ where
             id,
             f,
             value: RefCell::new(None),
-            observers: RefCell::new(FxHashSet::default()),
+            observers: RefCell::new(IdSet::default()),
             ts: PhantomData,
         });
         id.set_scope();
@@ -111,7 +109,7 @@ pub struct UpdaterEffect<T, I, C, U> {
     compute: C,
     on_change: U,
     value: RefCell<Option<T>>,
-    observers: RefCell<FxHashSet<Id>>,
+    observers: RefCell<IdSet>,
     registered: Cell<bool>,
     _phantom: PhantomData<I>,
 }
@@ -165,7 +163,7 @@ impl UpdaterEffect<(), (), (), ()> {
             compute,
             on_change,
             value: RefCell::new(None),
-            observers: RefCell::new(FxHashSet::default()),
+            observers: RefCell::new(IdSet::default()),
             registered: Cell::new(false),
             _phantom: PhantomData,
         });
@@ -352,7 +350,7 @@ pub(crate) fn observer_clean_up(effect: &Rc<dyn EffectTrait>) {
     let observers = effect.clear_observers();
     for observer in observers {
         if let Some(signal) = observer.signal() {
-            signal.subscribers.lock().remove(&effect_id);
+            signal.remove_subscriber(effect_id);
         }
     }
 }
@@ -381,7 +379,7 @@ where
         self.observers.borrow_mut().insert(id);
     }
 
-    fn clear_observers(&self) -> FxHashSet<Id> {
+    fn clear_observers(&self) -> IdSet {
         mem::take(&mut *self.observers.borrow_mut())
     }
 
@@ -420,7 +418,7 @@ where
         self.observers.borrow_mut().insert(id);
     }
 
-    fn clear_observers(&self) -> FxHashSet<Id> {
+    fn clear_observers(&self) -> IdSet {
         mem::take(&mut *self.observers.borrow_mut())
     }
 
@@ -473,7 +471,7 @@ impl SignalTracker {
 
         let tracking_effect: Rc<dyn EffectTrait> = Rc::new(TrackingEffect {
             id: self.id,
-            observers: RefCell::new(FxHashSet::default()),
+            observers: RefCell::new(IdSet::default()),
             on_change: self.on_change.clone(),
         });
 
@@ -498,7 +496,7 @@ impl SignalTracker {
 
 struct TrackingEffect {
     id: Id,
-    observers: RefCell<FxHashSet<Id>>,
+    observers: RefCell<IdSet>,
     on_change: Rc<dyn Fn()>,
 }
 
@@ -516,7 +514,7 @@ impl EffectTrait for TrackingEffect {
         self.observers.borrow_mut().insert(id);
     }
 
-    fn clear_observers(&self) -> FxHashSet<Id> {
+    fn clear_observers(&self) -> IdSet {
         mem::take(&mut *self.observers.borrow_mut())
     }
 

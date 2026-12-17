@@ -1,5 +1,8 @@
 use std::sync::atomic::AtomicU64;
 
+use rustc_hash::FxHashSet;
+use smallvec::SmallVec;
+
 use crate::{
     effect::observer_clean_up,
     runtime::{RUNTIME, Runtime},
@@ -10,6 +13,146 @@ use crate::{
 /// An internal id which can reference a Signal/Effect/Scope.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Id(u64);
+
+/// Compact set of `Id`s that stores up to 3 entries inline without heap allocation
+/// and spills to a boxed `FxHashSet<Id>` at 4 or more entries.
+#[derive(Debug, Clone)]
+pub enum IdSet {
+    Inline { len: u8, items: [Id; 3] },
+    Heap(Box<FxHashSet<Id>>),
+}
+
+impl Default for IdSet {
+    #[inline]
+    fn default() -> Self {
+        Self::Inline {
+            len: 0,
+            items: [Id(0); 3],
+        }
+    }
+}
+
+impl IdSet {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::Inline { len, .. } => *len == 0,
+            Self::Heap(set) => set.is_empty(),
+        }
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Inline { len, .. } => *len as usize,
+            Self::Heap(set) => set.len(),
+        }
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub fn contains(&self, id: &Id) -> bool {
+        match self {
+            Self::Inline { len, items } => items[..*len as usize].contains(id),
+            Self::Heap(set) => set.contains(id),
+        }
+    }
+
+    #[inline]
+    pub fn insert(&mut self, id: Id) -> bool {
+        match self {
+            Self::Inline { len, items } => {
+                let n = *len as usize;
+                if items[..n].contains(&id) {
+                    return false;
+                }
+                if n < 3 {
+                    items[n] = id;
+                    *len = (n + 1) as u8;
+                    return true;
+                }
+                let mut set = FxHashSet::with_capacity_and_hasher(4, Default::default());
+                for item in items.iter().copied() {
+                    set.insert(item);
+                }
+                set.insert(id);
+                *self = Self::Heap(Box::new(set));
+                true
+            }
+            Self::Heap(set) => set.insert(id),
+        }
+    }
+
+    #[inline]
+    pub fn remove(&mut self, id: &Id) -> bool {
+        match self {
+            Self::Inline { len, items } => {
+                let n = *len as usize;
+                if let Some(pos) = items[..n].iter().position(|x| x == id) {
+                    items[pos] = items[n - 1];
+                    *len = (n - 1) as u8;
+                    true
+                } else {
+                    false
+                }
+            }
+            Self::Heap(set) => {
+                let removed = set.remove(id);
+                if set.is_empty() {
+                    *self = Self::default();
+                }
+                removed
+            }
+        }
+    }
+
+    #[inline]
+    pub fn to_smallvec(&self) -> SmallVec<[Id; 4]> {
+        match self {
+            Self::Inline { len, items } => SmallVec::from_slice(&items[..*len as usize]),
+            Self::Heap(set) => set.iter().copied().collect(),
+        }
+    }
+}
+
+pub enum IdSetIntoIter {
+    Inline { items: [Id; 3], idx: u8, len: u8 },
+    Heap(std::collections::hash_set::IntoIter<Id>),
+}
+
+impl Iterator for IdSetIntoIter {
+    type Item = Id;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Inline { items, idx, len } => {
+                if *idx < *len {
+                    let item = items[*idx as usize];
+                    *idx += 1;
+                    Some(item)
+                } else {
+                    None
+                }
+            }
+            Self::Heap(iter) => iter.next(),
+        }
+    }
+}
+
+impl IntoIterator for IdSet {
+    type Item = Id;
+    type IntoIter = IdSetIntoIter;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        match self {
+            Self::Inline { len, items } => IdSetIntoIter::Inline { items, idx: 0, len },
+            Self::Heap(set) => IdSetIntoIter::Heap((*set).into_iter()),
+        }
+    }
+}
 
 impl Id {
     /// Create a new Id that's next in order
@@ -63,6 +206,10 @@ impl Id {
     /// Dispose the relevant resources that's linking to this Id, and the all the children
     /// and grandchildren.
     pub(crate) fn dispose(&self) {
+        self.dispose_inner(true);
+    }
+
+    fn dispose_inner(&self, detach_from_parent: bool) {
         if !Runtime::is_ui_thread() {
             // Bounce disposal work to the UI thread so we clean up the correct runtime.
             SYNC_RUNTIME.enqueue_disposals([*self]);
@@ -72,7 +219,17 @@ impl Id {
         if let Ok((children, signal, effect)) = RUNTIME.try_with(|runtime| {
             // Clean up scope-specific data
             runtime.scope_contexts.borrow_mut().remove(self);
-            runtime.parents.borrow_mut().remove(self);
+            if let Some(parent) = runtime.parents.borrow_mut().remove(self)
+                && detach_from_parent
+            {
+                let mut children_map = runtime.children.borrow_mut();
+                if let Some(siblings) = children_map.get_mut(&parent) {
+                    siblings.remove(self);
+                    if siblings.is_empty() {
+                        children_map.remove(&parent);
+                    }
+                }
+            }
 
             (
                 runtime.children.borrow_mut().remove(self),
@@ -82,7 +239,7 @@ impl Id {
         }) {
             if let Some(children) = children {
                 for child in children {
-                    child.dispose();
+                    child.dispose_inner(false);
                 }
             }
 

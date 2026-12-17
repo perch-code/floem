@@ -1,14 +1,11 @@
-use std::{any::Any, cell::RefCell, fmt, marker::PhantomData, rc::Rc, sync::Arc};
-
-use parking_lot::Mutex;
-use rustc_hash::FxHashSet;
+use std::{any::Any, fmt, marker::PhantomData};
 
 use crate::{
     create_effect, create_updater,
     id::Id,
     memo::{Memo, create_memo},
     runtime::{RUNTIME, Runtime},
-    signal::{ReadSignal, RwSignal, SignalState, SignalValue, WriteSignal},
+    signal::{ReadSignal, RwSignal, SignalState, WriteSignal},
     storage::{SyncStorage, UnsyncStorage},
     trigger::{Trigger, create_trigger},
 };
@@ -320,11 +317,7 @@ impl Scope {
         let signal = if let Some(signal) = self.0.signal() {
             signal
         } else {
-            let signal = SignalState {
-                id: self.0,
-                subscribers: Arc::new(Mutex::new(FxHashSet::default())),
-                value: SignalValue::Local(Rc::new(RefCell::new(()))),
-            };
+            let signal = SignalState::new_local_with_id(self.0, ());
             self.0.add_signal(signal.clone());
             signal
         };

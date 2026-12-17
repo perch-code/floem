@@ -7,8 +7,6 @@ use std::{
     sync::Arc,
 };
 
-use rustc_hash::FxHashSet;
-
 #[cfg(debug_assertions)]
 use std::cell::Cell;
 #[cfg(debug_assertions)]
@@ -18,7 +16,7 @@ use parking_lot::{Mutex, MutexGuard};
 
 use crate::{
     SignalGet, SignalUpdate,
-    id::Id,
+    id::{Id, IdSet},
     read::{SignalRead, SignalTrack, SignalWith},
     runtime::{RUNTIME, Runtime},
     storage::{Storage, SyncStorage, UnsyncStorage},
@@ -415,6 +413,7 @@ where
     T: Any + 'static,
 {
     let id = SignalState::new(value);
+    id.set_scope();
     (
         ReadSignal {
             id,
@@ -429,18 +428,60 @@ where
     )
 }
 
-/// Internal state for a signal; stores the value and subscriber set.
-#[derive(Clone)]
-pub(crate) struct SignalState {
-    pub(crate) id: Id,
-    pub(crate) value: SignalValue,
-    pub(crate) subscribers: Arc<Mutex<FxHashSet<Id>>>,
+pub(crate) trait LocalSignalAny: Any {
+    fn id(&self) -> Id;
+    fn add_subscriber(&self, effect_id: Id);
+    fn remove_subscriber(&self, effect_id: Id);
+    fn subscriber_ids(&self) -> smallvec::SmallVec<[Id; 4]>;
+    fn as_any(&self) -> &dyn Any;
+    fn into_any_rc(self: Rc<Self>) -> Rc<dyn Any>;
 }
 
+/// Single-allocation UI-thread signal storing both its inline subscriber set and value.
+pub(crate) struct LocalSignal<T> {
+    pub(crate) id: Id,
+    pub(crate) subscribers: RefCell<IdSet>,
+    pub(crate) value: TrackedRefCell<T>,
+}
+
+impl<T: 'static> LocalSignalAny for LocalSignal<T> {
+    #[inline]
+    fn id(&self) -> Id {
+        self.id
+    }
+
+    #[inline]
+    fn add_subscriber(&self, effect_id: Id) {
+        self.subscribers.borrow_mut().insert(effect_id);
+    }
+
+    #[inline]
+    fn remove_subscriber(&self, effect_id: Id) {
+        self.subscribers.borrow_mut().remove(&effect_id);
+    }
+
+    #[inline]
+    fn subscriber_ids(&self) -> smallvec::SmallVec<[Id; 4]> {
+        self.subscribers.borrow().to_smallvec()
+    }
+
+    #[inline]
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    #[inline]
+    fn into_any_rc(self: Rc<Self>) -> Rc<dyn Any> {
+        self
+    }
+}
+
+/// Internal state for a signal; local UI-thread signals live in a single `Rc<LocalSignal<T>>`
+/// without `Arc` or `Mutex`, while cross-thread signals use `SyncSignal`.
 #[derive(Clone)]
-pub(crate) enum SignalValue {
-    Sync(Arc<dyn Any + Send + Sync>),
-    Local(Rc<dyn Any>),
+pub(crate) enum SignalState {
+    Local(Rc<dyn LocalSignalAny>),
+    Sync(Box<SyncSignal>),
 }
 
 #[allow(dead_code)]
@@ -450,6 +491,19 @@ pub enum SignalBorrow<'a, T> {
 }
 
 impl SignalState {
+    #[inline]
+    pub(crate) fn id(&self) -> Id {
+        match self {
+            Self::Local(s) => s.id(),
+            Self::Sync(s) => s.id,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_local(&self) -> bool {
+        matches!(self, Self::Local(_))
+    }
+
     #[allow(clippy::new_ret_no_self)]
     #[cfg_attr(debug_assertions, track_caller)]
     pub fn new<T>(value: T) -> Id
@@ -458,14 +512,17 @@ impl SignalState {
     {
         Runtime::assert_ui_thread();
         let id = Id::next();
-        let value = TrackedRefCell::new(value);
-        let signal = SignalState {
-            id,
-            subscribers: Arc::new(Mutex::new(FxHashSet::default())),
-            value: SignalValue::Local(Rc::new(value)),
-        };
+        let signal = Self::new_local_with_id(id, value);
         id.add_signal(signal);
         id
+    }
+
+    pub(crate) fn new_local_with_id<T: 'static>(id: Id, value: T) -> Self {
+        Self::Local(Rc::new(LocalSignal {
+            id,
+            subscribers: RefCell::new(IdSet::default()),
+            value: TrackedRefCell::new(value),
+        }))
     }
 
     pub fn new_sync<T>(value: T) -> Id
@@ -474,7 +531,7 @@ impl SignalState {
     {
         let id = Id::next();
         let value = Arc::new(Mutex::new(value));
-        let subscribers = Arc::new(Mutex::new(FxHashSet::default()));
+        let subscribers = Arc::new(Mutex::new(IdSet::default()));
         // Sync signals live in the global sync runtime; we don't store them in the TLS runtime.
         SYNC_RUNTIME.insert_signal(
             id,
@@ -502,26 +559,27 @@ impl SignalState {
     #[allow(dead_code)]
     #[cfg_attr(debug_assertions, track_caller)]
     pub fn borrow<T: 'static>(&self) -> SignalBorrow<'_, T> {
-        match &self.value {
-            SignalValue::Sync(v) => {
-                let v = v
+        match self {
+            Self::Sync(s) => {
+                let v = s
+                    .value
                     .as_ref()
                     .downcast_ref::<Mutex<T>>()
                     .expect("to downcast signal type");
                 SignalBorrow::Sync(v.lock())
             }
-            SignalValue::Local(v) => {
-                let v = v
-                    .as_ref()
-                    .downcast_ref::<TrackedRefCell<T>>()
+            Self::Local(s) => {
+                let sig = s
+                    .as_any()
+                    .downcast_ref::<LocalSignal<T>>()
                     .expect("to downcast signal type");
                 #[cfg(debug_assertions)]
                 {
-                    SignalBorrow::Local(v.borrow_at(Location::caller()))
+                    SignalBorrow::Local(sig.value.borrow_at(Location::caller()))
                 }
                 #[cfg(not(debug_assertions))]
                 {
-                    SignalBorrow::Local(v.borrow())
+                    SignalBorrow::Local(sig.value.borrow())
                 }
             }
         }
@@ -529,26 +587,27 @@ impl SignalState {
 
     #[cfg_attr(debug_assertions, track_caller)]
     pub(crate) fn get_untracked<T: Clone + 'static>(&self) -> T {
-        match &self.value {
-            SignalValue::Sync(v) => {
-                let v = v
+        match self {
+            Self::Sync(s) => {
+                let v = s
+                    .value
                     .as_ref()
                     .downcast_ref::<Mutex<T>>()
                     .expect("to downcast signal type");
                 v.lock().clone()
             }
-            SignalValue::Local(v) => {
-                let v = v
-                    .as_ref()
-                    .downcast_ref::<TrackedRefCell<T>>()
+            Self::Local(s) => {
+                let sig = s
+                    .as_any()
+                    .downcast_ref::<LocalSignal<T>>()
                     .expect("to downcast signal type");
                 #[cfg(debug_assertions)]
                 {
-                    v.borrow_at(Location::caller()).clone()
+                    sig.value.borrow_at(Location::caller()).clone()
                 }
                 #[cfg(not(debug_assertions))]
                 {
-                    v.borrow().clone()
+                    sig.value.borrow().clone()
                 }
             }
         }
@@ -562,26 +621,27 @@ impl SignalState {
 
     #[cfg_attr(debug_assertions, track_caller)]
     pub(crate) fn with_untracked<O, T: 'static>(&self, f: impl FnOnce(&T) -> O) -> O {
-        match &self.value {
-            SignalValue::Sync(v) => {
-                let v = v
+        match self {
+            Self::Sync(s) => {
+                let v = s
+                    .value
                     .as_ref()
                     .downcast_ref::<Mutex<T>>()
                     .expect("to downcast signal type");
                 f(&v.lock())
             }
-            SignalValue::Local(v) => {
-                let v = v
-                    .as_ref()
-                    .downcast_ref::<TrackedRefCell<T>>()
+            Self::Local(s) => {
+                let sig = s
+                    .as_any()
+                    .downcast_ref::<LocalSignal<T>>()
                     .expect("to downcast signal type");
                 #[cfg(debug_assertions)]
                 {
-                    f(&v.borrow_at(Location::caller()))
+                    f(&sig.value.borrow_at(Location::caller()))
                 }
                 #[cfg(not(debug_assertions))]
                 {
-                    f(&v.borrow())
+                    f(&sig.value.borrow())
                 }
             }
         }
@@ -607,11 +667,17 @@ impl SignalState {
 
     #[cfg_attr(debug_assertions, track_caller)]
     pub(crate) fn update_value_local<U, T: 'static>(&self, f: impl FnOnce(&mut T) -> U) -> U {
-        let value = self.as_local::<T>();
+        let sig = match self {
+            Self::Local(s) => s
+                .as_any()
+                .downcast_ref::<LocalSignal<T>>()
+                .expect("to downcast signal type"),
+            Self::Sync(_) => unreachable!("expected local signal storage"),
+        };
         #[cfg(debug_assertions)]
-        let mut guard = value.borrow_mut_at(Location::caller());
+        let mut guard = sig.value.borrow_mut_at(Location::caller());
         #[cfg(not(debug_assertions))]
-        let mut guard = value.borrow_mut();
+        let mut guard = sig.value.borrow_mut();
         let result = f(&mut *guard);
         drop(guard);
         self.run_effects();
@@ -619,7 +685,19 @@ impl SignalState {
     }
 
     pub(crate) fn subscriber_ids(&self) -> smallvec::SmallVec<[Id; 4]> {
-        self.subscribers.lock().iter().copied().collect()
+        match self {
+            Self::Local(s) => s.subscriber_ids(),
+            Self::Sync(s) => s.subscribers.lock().to_smallvec(),
+        }
+    }
+
+    pub(crate) fn remove_subscriber(&self, effect_id: Id) {
+        match self {
+            Self::Local(s) => s.remove_subscriber(effect_id),
+            Self::Sync(s) => {
+                s.subscribers.lock().remove(&effect_id);
+            }
+        }
     }
 
     pub(crate) fn run_effects(&self) {
@@ -647,29 +725,36 @@ impl SignalState {
     pub(crate) fn subscribe(&self) {
         RUNTIME.with(|runtime| {
             if let Some(effect) = runtime.current_effect.borrow().as_ref() {
-                self.subscribers.lock().insert(effect.id());
-                effect.add_observer(self.id);
+                match self {
+                    Self::Local(s) => s.add_subscriber(effect.id()),
+                    Self::Sync(s) => {
+                        s.subscribers.lock().insert(effect.id());
+                    }
+                }
+                effect.add_observer(self.id());
             }
         });
     }
 
     pub(crate) fn as_sync<T: Send + Sync + 'static>(&self) -> Arc<Mutex<T>> {
-        match &self.value {
-            SignalValue::Sync(v) => v
+        match self {
+            Self::Sync(s) => s
+                .value
                 .clone()
                 .downcast::<Mutex<T>>()
                 .expect("to downcast signal type"),
-            SignalValue::Local(_) => unreachable!("expected sync signal storage"),
+            Self::Local(_) => unreachable!("expected sync signal storage"),
         }
     }
 
-    pub(crate) fn as_local<T: 'static>(&self) -> Rc<TrackedRefCell<T>> {
-        match &self.value {
-            SignalValue::Local(v) => v
+    pub(crate) fn as_local<T: 'static>(&self) -> Rc<LocalSignal<T>> {
+        match self {
+            Self::Local(s) => s
                 .clone()
-                .downcast::<TrackedRefCell<T>>()
+                .into_any_rc()
+                .downcast::<LocalSignal<T>>()
                 .expect("to downcast signal type"),
-            SignalValue::Sync(_) => unreachable!("expected local signal storage"),
+            Self::Sync(_) => unreachable!("expected local signal storage"),
         }
     }
 }
@@ -761,7 +846,7 @@ impl<T: Send + Sync> SignalWrite<T> for RwSignal<T, SyncStorage> {
     {
         self.id().signal().map(|signal| {
             crate::write::WriteRef::Sync(crate::write::SyncWriteRef::new(
-                signal.id,
+                signal.id(),
                 signal.as_sync::<T>(),
             ))
         })
@@ -847,7 +932,7 @@ impl<T: Send + Sync> SignalWrite<T> for WriteSignal<T, SyncStorage> {
     {
         self.id().signal().map(|signal| {
             crate::write::WriteRef::Sync(crate::write::SyncWriteRef::new(
-                signal.id,
+                signal.id(),
                 signal.as_sync::<T>(),
             ))
         })
@@ -956,7 +1041,7 @@ impl<T> SignalWrite<T> for RwSignal<T, UnsyncStorage> {
         Runtime::assert_ui_thread();
         self.id().signal().map(|signal| {
             crate::write::WriteRef::Local(crate::write::LocalWriteRef::new(
-                signal.id,
+                signal.id(),
                 signal.as_local::<T>(),
             ))
         })
@@ -1015,7 +1100,7 @@ impl<T> SignalWrite<T> for WriteSignal<T, UnsyncStorage> {
         Runtime::assert_ui_thread();
         self.id().signal().map(|signal| {
             crate::write::WriteRef::Local(crate::write::LocalWriteRef::new(
-                signal.id,
+                signal.id(),
                 signal.as_local::<T>(),
             ))
         })

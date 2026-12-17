@@ -15,7 +15,7 @@ use smallvec::SmallVec;
 
 use crate::{
     effect::{EffectPriority, EffectTrait, run_effect},
-    id::Id,
+    id::{Id, IdSet},
     signal::SignalState,
     sync_runtime::SYNC_RUNTIME,
 };
@@ -39,7 +39,7 @@ static ENFORCE_UI_THREAD: AtomicBool = AtomicBool::new(false);
 pub struct Runtime {
     pub(crate) current_effect: RefCell<Option<Rc<dyn EffectTrait>>>,
     pub(crate) current_scope: RefCell<Id>,
-    pub(crate) children: RefCell<FxHashMap<Id, FxHashSet<Id>>>,
+    pub(crate) children: RefCell<FxHashMap<Id, IdSet>>,
     pub(crate) parents: RefCell<FxHashMap<Id, Id>>,
     pub(crate) signals: RefCell<FxHashMap<Id, SignalState>>,
     pub(crate) effects: RefCell<FxHashMap<Id, Rc<dyn EffectTrait>>>,
