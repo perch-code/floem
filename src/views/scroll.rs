@@ -1193,13 +1193,12 @@ impl View for Scroll {
     }
 
     fn paint(&mut self, cx: &mut crate::context::PaintCx) {
-        // this apply scroll delta of zero is cheap.
-        // it is here in the case that the available delta changed, this will catch it and update it to a better size
-        self.apply_scroll_delta(Vec2::ZERO);
-
         // Check which visual node we're painting
         // Scroll view creates multiple visual IDs for scrollbars/tracks
         if cx.target_id == self.id.get_element_id() {
+            // Re-clamp scroll offset once per paint (not once per scrollbar sub-element)
+            // in case the available scroll delta shrank.
+            self.apply_scroll_delta(Vec2::ZERO);
             // Main scroll container - children painted automatically by traversal
             return;
         }

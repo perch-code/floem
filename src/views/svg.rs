@@ -1,6 +1,6 @@
 use std::{cell::RefCell, rc::Rc};
 
-use floem_reactive::Effect;
+use floem_reactive::{Effect, UpdaterEffect};
 use floem_renderer::{
     Renderer,
     usvg::{self, Tree},
@@ -9,6 +9,7 @@ use peniko::{
     Brush, GradientKind, LinearGradientPosition,
     kurbo::{Point, Size},
 };
+use rustc_hash::FxHashMap;
 use sha2::{Digest, Sha256};
 
 use crate::{
@@ -135,10 +136,48 @@ impl SvgLayoutData {
     }
 }
 
+const SVG_CACHE_MAX_ENTRIES: usize = 512;
+type SvgCacheKey = (String, Option<String>);
+type SvgCacheValue = (Option<Rc<Tree>>, Rc<[u8]>);
+
+thread_local! {
+    static SVG_PARSE_CACHE: RefCell<FxHashMap<SvgCacheKey, SvgCacheValue>> =
+        RefCell::new(FxHashMap::default());
+}
+
+fn parse_and_hash_svg(text: &str, style: Option<&str>) -> SvgCacheValue {
+    let key = (text.to_owned(), style.map(str::to_owned));
+    if let Some(hit) = SVG_PARSE_CACHE.with(|cache| cache.borrow().get(&key).cloned()) {
+        return hit;
+    }
+    let svg_tree = Tree::from_str(
+        text,
+        &usvg::Options {
+            style_sheet: style.map(str::to_owned),
+            ..Default::default()
+        },
+    )
+    .ok()
+    .map(Rc::new);
+    let mut hasher = Sha256::new();
+    hasher.update(text.as_bytes());
+    let digest = hasher.finalize();
+    let hash: Rc<[u8]> = Rc::from(&digest[..]);
+    let entry = (svg_tree, hash);
+    SVG_PARSE_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= SVG_CACHE_MAX_ENTRIES {
+            cache.clear();
+        }
+        cache.insert(key, entry.clone());
+    });
+    entry
+}
+
 pub struct Svg {
     id: ViewId,
-    svg_tree: Option<Tree>,
-    svg_hash: Option<Vec<u8>>,
+    svg_tree: Option<Rc<Tree>>,
+    svg_hash: Option<Rc<[u8]>>,
     svg_style: SvgStyle,
     svg_string: String,
     svg_css: Option<String>,
@@ -212,20 +251,40 @@ impl Svg {
 pub fn svg(svg_str_fn: impl Into<SvgStrFn> + 'static) -> Svg {
     let id = ViewId::new();
     let svg_str_fn: SvgStrFn = svg_str_fn.into();
-    Effect::new(move |_| {
-        let new_svg_str = (svg_str_fn.str_fn)();
-        id.update_state(SvgOrStyle::Svg(new_svg_str));
-    });
+    let initial_svg_str = UpdaterEffect::new(
+        move || (svg_str_fn.str_fn)(),
+        move |new_svg_str| id.update_state(SvgOrStyle::Svg(new_svg_str)),
+    );
     let layout_data = Rc::new(RefCell::new(SvgLayoutData::new()));
+    let (svg_tree, svg_hash) = if initial_svg_str.is_empty() {
+        (None, None)
+    } else {
+        let (tree, hash) = parse_and_hash_svg(&initial_svg_str, None);
+        if let Some(t) = tree.as_ref() {
+            let size = t.size();
+            layout_data
+                .borrow_mut()
+                .set_size(size.width(), size.height());
+        }
+        (tree, Some(hash))
+    };
+    let aspect_ratio = svg_tree.as_ref().map_or(1., |tree| {
+        let size = tree.size();
+        if size.height() == 0.0 {
+            f32::NAN
+        } else {
+            size.width() / size.height()
+        }
+    });
     let mut svg = Svg {
         id,
-        svg_tree: None,
-        svg_hash: None,
+        svg_tree,
+        svg_hash,
         svg_style: Default::default(),
-        svg_string: Default::default(),
+        svg_string: initial_svg_str,
         css_prop: None,
         svg_css: None,
-        aspect_ratio: 1.,
+        aspect_ratio,
         layout_data,
     };
     svg.set_taffy_layout();
@@ -293,14 +352,7 @@ impl View for Svg {
             self.svg_string = text.clone();
             self.svg_css = style.clone();
 
-            let svg_tree = Tree::from_str(
-                text.as_str(),
-                &usvg::Options {
-                    style_sheet: style,
-                    ..Default::default()
-                },
-            )
-            .ok();
+            let (svg_tree, hash) = parse_and_hash_svg(text.as_str(), style.as_deref());
             {
                 let mut layout_data = self.layout_data.borrow_mut();
                 if let Some(tree) = svg_tree.as_ref() {
@@ -321,10 +373,6 @@ impl View for Svg {
                 }
             });
             self.svg_tree = svg_tree;
-
-            let mut hasher = Sha256::new();
-            hasher.update(text);
-            let hash = hasher.finalize().to_vec();
             self.svg_hash = Some(hash);
 
             self.id.request_layout();

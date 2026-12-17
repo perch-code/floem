@@ -349,6 +349,7 @@ pub struct EditorView {
     editor: RwSignal<Editor>,
     is_active: Memo<bool>,
     inner_node: Option<NodeId>,
+    last_editor_layout: Option<(u64, u64, u64)>,
 }
 
 impl EditorView {
@@ -876,25 +877,58 @@ impl EditorView {
         is_active: bool,
         screen_lines: &ScreenLines,
     ) {
+        use std::cell::RefCell;
+
+        struct IndentWidthCache {
+            indent_unit: &'static str,
+            font_size: usize,
+            family: Vec<crate::text::FamilyOwned>,
+            width: f64,
+        }
+        struct WsLayoutsCache {
+            color: Color,
+            font_size: usize,
+            family: Vec<crate::text::FamilyOwned>,
+            space: TextLayout,
+            tab: TextLayout,
+        }
+        thread_local! {
+            static INDENT_WIDTH_CACHE: RefCell<Option<IndentWidthCache>> = const { RefCell::new(None) };
+            static WS_LAYOUTS_CACHE: RefCell<Option<WsLayoutsCache>> = const { RefCell::new(None) };
+        }
+
         let edid = ed.id();
         let style = ed.style();
 
-        // TODO: cache indent text layout width
-        let indent_unit = ed.es.with_untracked(|es| es.indent_style()).as_str();
-        // TODO: don't assume font family is the same for all lines?
-        let family = style.font_family(edid, 0);
-        let attrs = Attrs::new()
-            .family(&family)
-            .font_size(style.font_size(edid, 0) as f32);
-        let attrs_list = AttrsList::new(attrs);
-
-        let mut indent_text = TextLayout::new();
-        indent_text.set_text(&format!("{indent_unit}a"), attrs_list, None);
-        let indent_text_width = indent_text
-            .cursor_point(indent_unit.len(), Affinity::Upstream)
-            .x;
-
         if ed.es.with(|s| s.show_indent_guide()) {
+            let indent_unit = ed.es.with_untracked(|es| es.indent_style()).as_str();
+            let family = style.font_family(edid, 0);
+            let font_size = style.font_size(edid, 0);
+            let indent_text_width = INDENT_WIDTH_CACHE.with(|cache| {
+                let mut cache = cache.borrow_mut();
+                if let Some(c) = cache.as_ref()
+                    && c.indent_unit == indent_unit
+                    && c.font_size == font_size
+                    && c.family.as_slice() == family.as_ref()
+                {
+                    return c.width;
+                }
+                let attrs = Attrs::new().family(&family).font_size(font_size as f32);
+                let attrs_list = AttrsList::new(attrs);
+                let mut indent_text = TextLayout::new();
+                indent_text.set_text(&format!("{indent_unit}a"), attrs_list, None);
+                let width = indent_text
+                    .cursor_point(indent_unit.len(), Affinity::Upstream)
+                    .x;
+                *cache = Some(IndentWidthCache {
+                    indent_unit,
+                    font_size,
+                    family: family.to_vec(),
+                    width,
+                });
+                width
+            });
+
             // Cache the indent guide color outside the loop to avoid repeated signal access
             let indent_guide_color = ed.es.with_untracked(|es| es.indent_guide());
             for (line, y) in screen_lines.iter_lines_y() {
@@ -919,38 +953,65 @@ impl EditorView {
         };
         Self::paint_cursor_caret(cx, ed, is_active, screen_lines);
 
-        // Pre-create whitespace indicator TextLayouts outside the loop.
-        // This avoids creating new TextLayout objects for every line, which is expensive.
-        // We use line 0's font properties, consistent with how indent guides are rendered.
-        // TODO: consider caching these in the Editor if font properties change frequently.
-        let whitespace_color = ed.es.with_untracked(|es| es.visible_whitespace());
-        let ws_attrs = Attrs::new()
-            .color(whitespace_color)
-            .family(&family)
-            .font_size(style.font_size(edid, 0) as f32);
-        let ws_attrs_list = AttrsList::new(ws_attrs);
-        let mut space_text = TextLayout::new();
-        space_text.set_text("·", ws_attrs_list.clone(), None);
-        let mut tab_text = TextLayout::new();
-        tab_text.set_text("→", ws_attrs_list, None);
+        // Build/fetch whitespace indicator TextLayouts lazily only if a visible line
+        // actually has whitespace markers.
+        let mut ws_ready = false;
 
         for (line, y) in screen_lines.iter_lines_y() {
             let text_layout = ed.text_layout(line);
 
             EditorView::paint_extra_style(cx, &text_layout.extra_style, y, viewport);
 
-            if let Some(whitespaces) = &text_layout.whitespaces {
-                for (c, (x0, _x1)) in whitespaces.iter() {
-                    match *c {
-                        '\t' => {
-                            tab_text.draw(cx, Point::new(*x0, y));
+            if let Some(whitespaces) = &text_layout.whitespaces
+                && !whitespaces.is_empty()
+            {
+                if !ws_ready {
+                    let whitespace_color = ed.es.with_untracked(|es| es.visible_whitespace());
+                    let family = style.font_family(edid, 0);
+                    let font_size = style.font_size(edid, 0);
+                    WS_LAYOUTS_CACHE.with(|cache| {
+                        let mut cache = cache.borrow_mut();
+                        let hit = cache.as_ref().is_some_and(|c| {
+                            c.color == whitespace_color
+                                && c.font_size == font_size
+                                && c.family.as_slice() == family.as_ref()
+                        });
+                        if !hit {
+                            let ws_attrs = Attrs::new()
+                                .color(whitespace_color)
+                                .family(&family)
+                                .font_size(font_size as f32);
+                            let ws_attrs_list = AttrsList::new(ws_attrs);
+                            let mut space = TextLayout::new();
+                            space.set_text("·", ws_attrs_list.clone(), None);
+                            let mut tab = TextLayout::new();
+                            tab.set_text("→", ws_attrs_list, None);
+                            *cache = Some(WsLayoutsCache {
+                                color: whitespace_color,
+                                font_size,
+                                family: family.to_vec(),
+                                space,
+                                tab,
+                            });
                         }
-                        ' ' => {
-                            space_text.draw(cx, Point::new(*x0, y));
-                        }
-                        _ => {}
-                    }
+                    });
+                    ws_ready = true;
                 }
+                WS_LAYOUTS_CACHE.with(|cache| {
+                    let cache = cache.borrow();
+                    let ws = cache.as_ref().unwrap();
+                    for (c, (x0, _x1)) in whitespaces.iter() {
+                        match *c {
+                            '\t' => {
+                                ws.tab.draw(cx, Point::new(*x0, y));
+                            }
+                            ' ' => {
+                                ws.space.draw(cx, Point::new(*x0, y));
+                            }
+                            _ => {}
+                        }
+                    }
+                });
             }
 
             text_layout.text.draw(cx, Point::new(0.0, y));
@@ -1008,6 +1069,12 @@ impl View for EditorView {
             } else {
                 0.0
             };
+
+            let layout_key = (width.to_bits(), height.to_bits(), margin_bottom.to_bits());
+            if self.last_editor_layout == Some(layout_key) {
+                return;
+            }
+            self.last_editor_layout = Some(layout_key);
 
             let style = Style::new()
                 .width(width)
@@ -1173,6 +1240,7 @@ pub fn editor_view(
         editor,
         is_active,
         inner_node: None,
+        last_editor_layout: None,
     };
 
     ed_view.set_taffy_layout();

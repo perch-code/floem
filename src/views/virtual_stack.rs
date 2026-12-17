@@ -11,7 +11,6 @@ use floem_reactive::{
     Effect, ReadSignal, RwSignal, Scope, SignalGet, SignalTrack, SignalUpdate, SignalWith,
 };
 use peniko::kurbo::Rect;
-use smallvec::SmallVec;
 use taffy::{Dimension, FlexDirection, tree::NodeId};
 use understory_virtual_list::{
     ExtentModel, FixedExtentModel, PrefixSumExtentModel, compute_visible_strip,
@@ -428,12 +427,11 @@ where
         let (prev_before, prev_content, diff) =
             if let Some((prev_before, prev_content, HashRun(prev_hash))) = prev {
                 let mut diff = diff(&prev_hash, &hashed_items);
-                let mut items = items
-                    .into_iter()
-                    .map(Some)
-                    .collect::<SmallVec<[Option<_>; 128]>>();
-                for added in &mut diff.added {
-                    added.view = Some(items[added.at].take().unwrap());
+                if !diff.added.is_empty() {
+                    let mut items: Vec<Option<T>> = items.into_iter().map(Some).collect();
+                    for added in &mut diff.added {
+                        added.view = items[added.at].take();
+                    }
                 }
                 (prev_before, prev_content, diff)
             } else {

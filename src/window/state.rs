@@ -987,6 +987,7 @@ impl WindowState {
     /// transforms, damage, and hit-testing consistency.
     pub fn update_box_tree_from_layout(&mut self) {
         self.invalidate_focus_nav_cache();
+        let mut pending_text_finalizes = Vec::new();
         let taffy = self.layout_tree.borrow();
         let mut box_tree = self.box_tree.borrow_mut();
         VIEW_STORAGE.with_borrow(|s| {
@@ -996,8 +997,14 @@ impl WindowState {
                 &mut box_tree,
                 self.root_layout_node,
                 Vec2::ZERO, // parent_scroll - root has no parent scroll
+                &mut pending_text_finalizes,
             );
         });
+        drop(box_tree);
+        drop(taffy);
+        for (tls, width) in pending_text_finalizes {
+            tls.borrow_mut().finalize_for_width(width);
+        }
         // Clear pending individual updates since the full tree walk handled everything
         self.views_needing_box_tree_update.clear();
         self.needs_box_tree_from_layout = false;
@@ -1033,7 +1040,7 @@ impl WindowState {
                         };
 
                     let props =
-                        compute_view_box_properties(s, view_id, layout, parent_scroll);
+                        compute_view_box_properties(s, view_id, layout, parent_scroll, None);
 
                     // Update box tree
                     let mut box_tree = self.box_tree.borrow_mut();
@@ -1578,12 +1585,15 @@ struct ViewBoxProperties {
     clip: Option<RoundedRect>,
 }
 
+type PendingTextFinalize = (Rc<RefCell<crate::text::TextLayoutState>>, f32);
+
 // New helper function to compute view's box tree properties
 fn compute_view_box_properties(
     s: &ViewStorage,
     view_id: ViewId,
     layout: taffy::Layout,
     parent_scroll: Vec2,
+    pending_text_finalizes: Option<&mut Vec<PendingTextFinalize>>,
 ) -> ViewBoxProperties {
     let size = Size::new(layout.size.width as f64, layout.size.height as f64);
     let local_rect = Rect::from_origin_size(Point::ZERO, size);
@@ -1602,6 +1612,15 @@ fn compute_view_box_properties(
         .view_transform_props
         .clip_rect(local_rect, &font_size_cx);
     let element_id = state_borrow.element_id;
+
+    if let Some(pending) = pending_text_finalizes
+        && let Some(tls) = &state_borrow.text_layout_state
+    {
+        let width = layout.content_box_width();
+        if tls.borrow().needs_finalize_for_width(width) {
+            pending.push((Rc::clone(tls), width));
+        }
+    }
 
     drop(state_borrow);
 
@@ -1629,6 +1648,7 @@ fn compute_absolute_transforms_and_boxes(
     box_tree: &mut BoxTree,
     node: NodeId,
     parent_scroll: Vec2,
+    pending_text_finalizes: &mut Vec<(Rc<RefCell<crate::text::TextLayoutState>>, f32)>,
 ) {
     use taffy::TraversePartialTree;
 
@@ -1647,6 +1667,12 @@ fn compute_absolute_transforms_and_boxes(
         let unchanged_scroll = {
             let state_borrow = state.borrow();
             if !state_borrow.box_props_dirty && state_borrow.last_box_sync == Some(sync_key) {
+                if let Some(tls) = &state_borrow.text_layout_state {
+                    let width = layout.content_box_width();
+                    if tls.borrow().needs_finalize_for_width(width) {
+                        pending_text_finalizes.push((Rc::clone(tls), width));
+                    }
+                }
                 Some(state_borrow.child_translation)
             } else {
                 None
@@ -1656,7 +1682,13 @@ fn compute_absolute_transforms_and_boxes(
         if let Some(scroll) = unchanged_scroll {
             scroll
         } else {
-            let props = compute_view_box_properties(s, view_id, layout, parent_scroll);
+            let props = compute_view_box_properties(
+                s,
+                view_id,
+                layout,
+                parent_scroll,
+                Some(pending_text_finalizes),
+            );
 
             // Update box tree
             box_tree.set_local_bounds(props.element_id.0, props.local_rect);
@@ -1674,6 +1706,13 @@ fn compute_absolute_transforms_and_boxes(
     };
 
     for child in taffy.child_ids(node) {
-        compute_absolute_transforms_and_boxes(s, taffy, box_tree, child, next_scroll);
+        compute_absolute_transforms_and_boxes(
+            s,
+            taffy,
+            box_tree,
+            child,
+            next_scroll,
+            pending_text_finalizes,
+        );
     }
 }

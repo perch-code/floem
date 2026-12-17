@@ -1,6 +1,6 @@
 use std::{any::Any, cell::RefCell, rc::Rc};
 
-use floem_reactive::Effect;
+use floem_reactive::UpdaterEffect;
 use floem_renderer::text::{Attrs, AttrsList, AttrsOwned};
 use peniko::{Color, color::palette};
 use smallvec::{SmallVec, smallvec};
@@ -30,23 +30,21 @@ pub struct RichText {
 }
 
 pub fn rich_text(
-    text: String,
-    attrs_list: AttrsList,
+    _text: String,
+    _attrs_list: AttrsList,
     text_fn: impl Fn() -> (String, AttrsList) + 'static,
 ) -> RichText {
     let id = ViewId::new();
-    Effect::new(move |_| {
-        let (new_text, new_attrs) = text_fn();
+    let (init_text, init_attrs) = UpdaterEffect::new(text_fn, move |(new_text, new_attrs)| {
         id.update_state((new_text, new_attrs));
     });
 
     let layout_data = Rc::new(RefCell::new(TextLayoutState::new(Some(id))));
 
-    // Initialize the layout data with the text and attrs
+    // Initialize the layout data with the text, attrs, and wrap mode in one shape pass
     {
         let mut data = layout_data.borrow_mut();
-        data.set_text(&text, attrs_list, None);
-        data.set_text_overflow(WRAP);
+        data.set_text_with_overflow(&init_text, init_attrs, None, WRAP);
     }
 
     let mut rich_text = RichText {
@@ -143,8 +141,7 @@ impl View for RichText {
             let (text, attrs_list) = *state;
 
             let mut data = self.layout_data.borrow_mut();
-            data.set_text(&text, attrs_list, None);
-            data.set_text_overflow(self.text_overflow);
+            data.set_text_with_overflow(&text, attrs_list, None, self.text_overflow);
             drop(data);
 
             self.mark_text_measure_dirty();

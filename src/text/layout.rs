@@ -1,13 +1,12 @@
 use std::{
-    cell::RefCell,
-    collections::HashMap,
+    cell::{Cell, RefCell},
     num::NonZeroU8,
     ops::{Deref, DerefMut, Range},
     sync::LazyLock,
 };
 
 use floem_renderer::Renderer as _;
-use floem_renderer::text::{AttrsList, GlyphRunProps, TextBrush};
+use floem_renderer::text::{AttrsCacheKey, AttrsList, GlyphRunProps, TextBrush};
 use parking_lot::Mutex;
 use parley::swash::{FontRef, scale::ScaleContext, zeno};
 use parley::{
@@ -19,6 +18,7 @@ use peniko::{
     Fill, FontData,
     kurbo::{Affine, Point, Size},
 };
+use rustc_hash::FxHashMap;
 
 use crate::paint::Renderer;
 
@@ -29,17 +29,29 @@ use crate::paint::Renderer;
 pub static FONT_CONTEXT: LazyLock<Mutex<FontContext>> =
     LazyLock::new(|| Mutex::new(FontContext::new()));
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ShapedTextKey {
+    text: String,
+    attrs: AttrsCacheKey,
+    text_wrap_mode: u8,
+    overflow_wrap: u8,
+}
+
+const SHAPED_TEXT_CACHE_MAX_ENTRIES: usize = 1024;
+
 thread_local! {
     static LAYOUT_CONTEXT: RefCell<LayoutContext<TextBrush>> =
         RefCell::new(LayoutContext::new());
     static OUTLINE_SCALE_CONTEXT: RefCell<ScaleContext> =
         RefCell::new(ScaleContext::new());
-    static GLYPH_OUTLINE_BOUNDS_CACHE: RefCell<HashMap<GlyphOutlineBoundsKey, Option<zeno::Bounds>>> =
-        RefCell::new(HashMap::new());
-    static GLYPH_BITMAP_ROWS_CACHE: RefCell<HashMap<GlyphBitmapRowsKey, Option<(f32, f32)>>> =
-        RefCell::new(HashMap::new());
-    static MEASURED_CAP_HEIGHT_CACHE: RefCell<HashMap<MeasuredCapHeightKey, Option<f32>>> =
-        RefCell::new(HashMap::new());
+    static GLYPH_OUTLINE_BOUNDS_CACHE: RefCell<FxHashMap<GlyphOutlineBoundsKey, Option<zeno::Bounds>>> =
+        RefCell::new(FxHashMap::default());
+    static GLYPH_BITMAP_ROWS_CACHE: RefCell<FxHashMap<GlyphBitmapRowsKey, Option<(f32, f32)>>> =
+        RefCell::new(FxHashMap::default());
+    static MEASURED_CAP_HEIGHT_CACHE: RefCell<FxHashMap<MeasuredCapHeightKey, Option<f32>>> =
+        RefCell::new(FxHashMap::default());
+    static SHAPED_TEXT_CACHE: RefCell<FxHashMap<ShapedTextKey, Layout<TextBrush>>> =
+        RefCell::new(FxHashMap::default());
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -180,6 +192,7 @@ pub struct TextLayout {
     height_opt: Option<f32>,
     tab_width: Option<NonZeroU8>,
     tab_info: Option<TabInfo>,
+    centering_bounds_y_cache: Cell<Option<Option<(f32, f32)>>>,
 }
 
 impl std::fmt::Debug for TextLayout {
@@ -217,6 +230,14 @@ impl TextLayout {
     /// gestures.
     pub fn clear_selection_geometry_cache() {
         GLYPH_OUTLINE_BOUNDS_CACHE.with_borrow_mut(|cache| cache.clear());
+    }
+
+    /// Clears the thread-local shaped text cache.
+    ///
+    /// Call this after dynamically registering new fonts into [`FONT_CONTEXT`]
+    /// if text has already been shaped on the current thread.
+    pub fn clear_shaped_text_cache() {
+        SHAPED_TEXT_CACHE.with_borrow_mut(|cache| cache.clear());
     }
 
     /// Creates a new selection and clears the cached selection outline bounds.
@@ -365,6 +386,7 @@ impl TextLayout {
     }
 
     fn reflow(&mut self, width: Option<f32>) {
+        self.centering_bounds_y_cache.set(None);
         let max_advance = if self.text_wrap_mode == TextWrapMode::NoWrap {
             None
         } else {
@@ -392,6 +414,7 @@ impl TextLayout {
             height_opt: None,
             tab_width: None,
             tab_info: None,
+            centering_bounds_y_cache: Cell::new(None),
         }
     }
 
@@ -417,6 +440,37 @@ impl TextLayout {
             .tab_info
             .as_ref()
             .map_or(text, |ti| ti.display_text.as_str());
+
+        let cache_key = if self.width_opt.is_none()
+            && attrs_list.spans().is_empty()
+            && attrs_list.inline_boxes().is_empty()
+            && layout_text.len() <= 256
+        {
+            Some(ShapedTextKey {
+                text: layout_text.to_string(),
+                attrs: floem_renderer::text::AttrsOwned::new(attrs_list.defaults()).cache_key(),
+                text_wrap_mode: match self.text_wrap_mode {
+                    TextWrapMode::Wrap => 0,
+                    TextWrapMode::NoWrap => 1,
+                },
+                overflow_wrap: match self.overflow_wrap {
+                    OverflowWrap::Normal => 0,
+                    OverflowWrap::Anywhere => 1,
+                    OverflowWrap::BreakWord => 2,
+                },
+            })
+        } else {
+            None
+        };
+
+        if let Some(ref key) = cache_key {
+            let cached = SHAPED_TEXT_CACHE.with(|cache| cache.borrow().get(key).cloned());
+            if let Some(layout) = cached {
+                self.layout = layout;
+                self.centering_bounds_y_cache.set(None);
+                return;
+            }
+        }
 
         {
             let mut font_cx = FONT_CONTEXT.lock();
@@ -451,6 +505,16 @@ impl TextLayout {
         }
 
         self.reflow(self.width_opt);
+
+        if let Some(key) = cache_key {
+            SHAPED_TEXT_CACHE.with(|cache| {
+                let mut cache = cache.borrow_mut();
+                if cache.len() >= SHAPED_TEXT_CACHE_MAX_ENTRIES {
+                    cache.clear();
+                }
+                cache.insert(key, self.layout.clone());
+            });
+        }
     }
 
     /// Sets the primary wrap mode used when reflowing the layout.
@@ -823,7 +887,11 @@ impl TextLayout {
     /// A font that gives no cap height is measured by its `H`, and a line
     /// whose fonts have neither falls back to its ascent.
     pub fn centering_bounds_y(&self) -> Option<(f32, f32)> {
+        if let Some(cached) = self.centering_bounds_y_cache.get() {
+            return cached;
+        }
         if self.layout.is_empty() {
+            self.centering_bounds_y_cache.set(Some(None));
             return None;
         }
 
@@ -838,7 +906,9 @@ impl TextLayout {
             }
         }
 
-        (min_y.is_finite() && max_y.is_finite()).then_some((min_y, max_y))
+        let result = (min_y.is_finite() && max_y.is_finite()).then_some((min_y, max_y));
+        self.centering_bounds_y_cache.set(Some(result));
+        result
     }
 
     /// Draws the layout at the given origin using Floem's renderer wrapper.

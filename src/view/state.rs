@@ -428,6 +428,9 @@ pub struct ViewState {
     /// When set, children can access context provided in this scope.
     /// The scope hierarchy is kept in sync with the view hierarchy for proper cleanup.
     pub(crate) scope: Option<Scope>,
+    /// Optional shared text layout state (e.g. `Label`) finalized directly after layout
+    /// without subscribing to window-origin `LayoutChanged` events on every scroll.
+    pub(crate) text_layout_state: Option<Rc<RefCell<crate::text::TextLayoutState>>>,
     /// `merge_id` of the `computed_style` last extracted into `layout_props`/`view_style_props`/`view_transform_props`.
     pub(crate) last_extracted_computed_id: u64,
     /// Whether any extracted property currently has an active transition.
@@ -496,6 +499,7 @@ impl ViewState {
             children_scope: None,
             keyed_children: None,
             scope: None,
+            text_layout_state: None,
             last_extracted_computed_id: 0,
             has_active_transitions: false,
             last_box_sync: None,

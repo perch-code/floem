@@ -2,9 +2,8 @@ use std::{any::Any, cell::RefCell, fmt::Display, rc::Rc};
 
 use crate::{
     Clipboard, ViewId,
-    context::{EventCx, LayoutChangedListener, PaintCx, UpdateCx},
-    event::{Event, EventPropagation, FocusEvent, Phase, listener},
-    prelude::EventListenerTrait,
+    context::{EventCx, PaintCx, UpdateCx},
+    event::{Event, EventPropagation, FocusEvent, Phase},
     prop_extractor,
     style::{
         ContextValue, CustomStylable, CustomStyle, ExprStyle, FontProps, LineHeight, Selectable,
@@ -26,6 +25,7 @@ use peniko::{
     color::palette::{self},
     kurbo::Point,
 };
+use rustc_hash::FxHashMap;
 use ui_events::{
     keyboard::{Key, KeyState, KeyboardEvent},
     pointer::{PointerButtonEvent, PointerEvent},
@@ -105,12 +105,14 @@ pub struct Label {
     label_props: LabelProps,
     text_node: Option<taffy::NodeId>,
     layout_node: Option<taffy::NodeId>,
+    /// True once `style_pass` has built the initial styled text layout.
+    styled: bool,
 }
 
 impl Label {
     fn new_internal(id: ViewId, label: String) -> Self {
-        id.register_listener(LayoutChangedListener::listener_key());
         let layout_data = Rc::new(RefCell::new(TextLayoutState::new(Some(id))));
+        id.state().borrow_mut().text_layout_state = Some(layout_data.clone());
         let mut label = Label {
             id,
             label,
@@ -121,8 +123,8 @@ impl Label {
             selection_style: Default::default(),
             font_props: FontProps::default(),
             label_props: Default::default(),
+            styled: false,
         };
-        label.set_text_layout();
         label.set_taffy_layout();
         label.class(LabelClass)
     }
@@ -163,9 +165,7 @@ impl Label {
             move || label().to_string(),
             move |new_label| id.update_state(new_label),
         );
-        Self::new_internal(id, initial_label).on_event_cont(listener::FocusLost, move |_, _| {
-            id.request_layout();
-        })
+        Self::new_internal(id, initial_label)
     }
 
     fn with_effective_text_layout<O>(&self, with: impl FnOnce(&TextLayout) -> O) -> O {
@@ -227,10 +227,24 @@ impl Label {
             attrs = attrs.font_style(font_style);
         }
         let font_family = self.font_props.family().as_ref().map(|font_family| {
-            let family: Vec<FamilyOwned> = FamilyOwned::parse_list(font_family).collect();
-            family
+            thread_local! {
+                static FAMILY_LIST_CACHE: RefCell<FxHashMap<String, Rc<[FamilyOwned]>>> =
+                    RefCell::new(FxHashMap::default());
+            }
+            FAMILY_LIST_CACHE.with(|cache| {
+                let mut cache = cache.borrow_mut();
+                if let Some(parsed) = cache.get(font_family.as_str()) {
+                    return Rc::clone(parsed);
+                }
+                let parsed: Rc<[FamilyOwned]> = FamilyOwned::parse_list(font_family).collect();
+                if cache.len() >= 128 {
+                    cache.clear();
+                }
+                cache.insert(font_family.clone(), Rc::clone(&parsed));
+                parsed
+            })
         });
-        if let Some(font_family) = font_family.as_ref() {
+        if let Some(font_family) = font_family.as_deref() {
             attrs = attrs.family(font_family);
         }
         if let Some(font_weight) = self.font_props.weight() {
@@ -251,8 +265,7 @@ impl Label {
         let text_overflow = self.label_props.text_overflow();
 
         let mut layout_data = self.layout_data.borrow_mut();
-        layout_data.set_text(&self.label, attrs_list, align);
-        layout_data.set_text_overflow(text_overflow);
+        layout_data.set_text_with_overflow(&self.label, attrs_list, align, text_overflow);
 
         self.mark_text_measure_dirty();
     }
@@ -402,11 +415,6 @@ impl View for Label {
     }
 
     fn event(&mut self, cx: &mut EventCx) -> EventPropagation {
-        if let Some(layout) = LayoutChangedListener::extract(&cx.event) {
-            self.layout_data
-                .borrow_mut()
-                .finalize_for_width(layout.new_content_box.width() as f32);
-        }
         match &cx.event {
             Event::Focus(FocusEvent::Lost) => {
                 self.selection_state = SelectionState::None;
@@ -489,7 +497,9 @@ impl View for Label {
     }
 
     fn style_pass(&mut self, cx: &mut crate::context::StyleCx<'_>) {
-        if self.font_props.read(cx) | self.label_props.read(cx) {
+        let props_changed = self.font_props.read(cx) | self.label_props.read(cx);
+        if !self.styled || props_changed {
+            self.styled = true;
             self.layout_data.borrow_mut().clear_overflow_state();
             self.set_text_layout();
             self.id.request_layout();
@@ -504,10 +514,15 @@ impl View for Label {
         if state.is::<String>()
             && let Ok(state) = state.downcast::<String>()
         {
+            if self.label == *state {
+                return;
+            }
             self.label = *state;
-            self.layout_data.borrow_mut().clear_overflow_state();
-            self.set_text_layout();
-            cx.window_state.schedule_layout();
+            if self.styled {
+                self.layout_data.borrow_mut().clear_overflow_state();
+                self.set_text_layout();
+                cx.window_state.schedule_layout();
+            }
         }
     }
 
@@ -629,5 +644,75 @@ impl LabelCustomExprStyle {
                 .into(),
         );
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::headless::{HeadlessHarness, TestRoot};
+    use crate::peniko::Color;
+    use crate::reactive::{RwSignal, SignalGet, SignalUpdate};
+    use crate::text::Alignment;
+    use crate::views::Decorators;
+
+    #[test]
+    fn label_preserves_right_alignment_across_theme_toggle_and_text_update() {
+        let root = TestRoot::new();
+        let text = RwSignal::new("42".to_string());
+        let dark = RwSignal::new(false);
+
+        let lbl = Label::derived(move || text.get()).style(move |s| {
+            s.width(80.0)
+                .height(20.0)
+                .text_align(Alignment::End)
+                .color(if dark.get() {
+                    Color::WHITE
+                } else {
+                    Color::BLACK
+                })
+        });
+        let lbl_id = lbl.id();
+
+        let mut harness = HeadlessHarness::new_with_size(root, lbl, 200.0, 100.0);
+        harness.rebuild();
+
+        let first_line_x = || {
+            let state = lbl_id.state();
+            let tls = state.borrow().text_layout_state.clone().unwrap();
+            let tls = tls.borrow();
+            let layout = tls.get_effective_text_layout().unwrap();
+            layout
+                .parley_layout()
+                .lines()
+                .next()
+                .unwrap()
+                .metrics()
+                .offset
+        };
+
+        let x_light = first_line_x();
+        assert!(
+            x_light > 40.0,
+            "right-aligned '42' should sit near right edge, got x={x_light}"
+        );
+
+        // Toggle theme (color changes while box width stays 80.0).
+        dark.set(true);
+        harness.rebuild();
+        let x_dark = first_line_x();
+        assert!(
+            (x_dark - x_light).abs() < 0.5,
+            "right alignment must survive theme change without width change: light={x_light}, dark={x_dark}"
+        );
+
+        // Update label text while box width stays 80.0.
+        text.set("1000".to_string());
+        harness.rebuild();
+        let x_longer = first_line_x();
+        assert!(
+            x_longer > 20.0 && x_longer < x_dark,
+            "longer right-aligned text should shift left while remaining right-aligned: dark={x_dark}, longer={x_longer}"
+        );
     }
 }

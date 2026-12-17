@@ -90,30 +90,27 @@ where
 {
     let id = ViewId::new();
     Effect::new(move |prev_hash_run| {
-        let items = each_fn();
-        let items = items.into_iter().collect::<SmallVec<[_; 128]>>();
-        let hashed_items = items.iter().map(&key_fn).collect::<FxIndexSet<_>>();
+        let mut items: Vec<Option<T>> = each_fn().into_iter().map(Some).collect();
+        let hashed_items = items
+            .iter()
+            .map(|item| key_fn(item.as_ref().unwrap()))
+            .collect::<FxIndexSet<_>>();
         let diff = if let Some(HashRun(prev_hash_run)) = prev_hash_run {
             let mut cmds = diff(&prev_hash_run, &hashed_items);
-            let mut items = items
-                .into_iter()
-                .map(|i| Some(i))
-                .collect::<SmallVec<[Option<_>; 128]>>();
             for added in &mut cmds.added {
-                added.view = Some(items[added.at].take().unwrap());
+                added.view = items[added.at].take();
             }
             cmds
         } else {
             let mut diff = Diff::default();
-            for (i, item) in each_fn().into_iter().enumerate() {
-                diff.added.push(DiffOpAdd {
-                    at: i,
-                    view: Some(item),
-                });
+            for (i, item) in items.into_iter().enumerate() {
+                diff.added.push(DiffOpAdd { at: i, view: item });
             }
             diff
         };
-        id.update_state(diff);
+        if !diff.is_empty() {
+            id.update_state(diff);
+        }
         HashRun(hashed_items)
     });
     let view_fn = Box::new(Scope::current().enter_child(move |e| view_fn(e).into_any()));
@@ -135,7 +132,10 @@ impl<T> View for DynStack<T> {
     }
 
     fn update(&mut self, cx: &mut UpdateCx, state: Box<dyn std::any::Any>) {
-        if let Ok(diff) = state.downcast() {
+        if let Ok(diff) = state.downcast::<Diff<T>>() {
+            if diff.is_empty() {
+                return;
+            }
             apply_diff(
                 self.id(),
                 cx.window_state,

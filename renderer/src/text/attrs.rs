@@ -488,7 +488,65 @@ pub struct AttrsOwned {
     metadata: Option<usize>,
 }
 
+/// Bit-exact, hashable cache key capturing every field of [`AttrsOwned`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct AttrsCacheKey {
+    font_size_bits: u32,
+    line_height_kind: u8,
+    line_height_bits: u32,
+    color_bits: Option<[u32; 4]>,
+    family: Option<Vec<FamilyOwned>>,
+    weight_bits: Option<u32>,
+    style_kind: u8,
+    style_angle_bits: Option<u32>,
+    font_width_bits: Option<u32>,
+    word_break: Option<WordBreakStrength>,
+    metadata: Option<usize>,
+}
+
 impl AttrsOwned {
+    /// Produces a bit-exact hashable key covering every attribute.
+    pub fn cache_key(&self) -> AttrsCacheKey {
+        let Self {
+            font_size,
+            line_height,
+            color,
+            family,
+            weight,
+            style,
+            font_width,
+            word_break,
+            metadata,
+        } = self;
+        let (line_height_kind, line_height_bits) = match *line_height {
+            LineHeightValue::Normal(v) => (0u8, v.to_bits()),
+            LineHeightValue::Pt(v) => (1u8, v.to_bits()),
+        };
+        let color_bits = color.map(|c| {
+            let [r, g, b, a] = c.components;
+            [r.to_bits(), g.to_bits(), b.to_bits(), a.to_bits()]
+        });
+        let (style_kind, style_angle_bits) = match *style {
+            None => (0u8, None),
+            Some(FontStyle::Normal) => (1u8, None),
+            Some(FontStyle::Italic) => (2u8, None),
+            Some(FontStyle::Oblique(angle)) => (3u8, angle.map(f32::to_bits)),
+        };
+        AttrsCacheKey {
+            font_size_bits: font_size.to_bits(),
+            line_height_kind,
+            line_height_bits,
+            color_bits,
+            family: family.clone(),
+            weight_bits: weight.map(|w| w.value().to_bits()),
+            style_kind,
+            style_angle_bits,
+            font_width_bits: font_width.map(|w| w.ratio().to_bits()),
+            word_break: *word_break,
+            metadata: *metadata,
+        }
+    }
+
     /// Creates an owned copy of the given [`Attrs`], cloning the font family slice if present.
     pub fn new(attrs: Attrs) -> Self {
         Self {

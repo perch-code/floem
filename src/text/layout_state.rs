@@ -65,6 +65,11 @@ pub struct TextLayoutState {
     measured: Vec<(Option<u32>, TextOverflow, peniko::kurbo::Size)>,
     /// The width of the ellipsis in the base layout's attributes.
     ellipsis_width: Option<f32>,
+    /// Last width passed to `finalize_for_width` for the current base layout.
+    last_finalized_width: Option<f32>,
+    /// Reusable derived layout computed during `measure_overflow_size`, so
+    /// `finalize_for_width` avoids cloning and re-shaping/re-wrapping the same text.
+    last_measured_layout: Option<(Option<u32>, AvailableLayoutKind, TextLayout)>,
 }
 
 /// How many measured sizes a text keeps. Taffy asks a leaf for its
@@ -87,6 +92,8 @@ impl TextLayoutState {
             view_id,
             measured: Vec::new(),
             ellipsis_width: None,
+            last_finalized_width: None,
+            last_measured_layout: None,
         }
     }
 
@@ -101,6 +108,18 @@ impl TextLayoutState {
         self.text_layout = Some(text_layout);
         self.clear_measured();
         self.clear_overflow_state();
+    }
+
+    /// Replaces the base text, attributes, alignment, and overflow mode in a single shape pass.
+    pub fn set_text_with_overflow(
+        &mut self,
+        text: &str,
+        attrs_list: AttrsList,
+        text_align: Option<Alignment>,
+        text_overflow: TextOverflow,
+    ) {
+        self.text_overflow = text_overflow;
+        self.set_text(text, attrs_list, text_align);
     }
 
     /// Sets the overflow behavior used when finalizing constrained layouts.
@@ -172,6 +191,7 @@ impl TextLayoutState {
     fn clear_measured(&mut self) {
         self.measured.clear();
         self.ellipsis_width = None;
+        self.last_measured_layout = None;
     }
 
     fn ellipsis_text(base_text: &str, byte_end: usize, dots: bool) -> String {
@@ -352,6 +372,13 @@ impl TextLayoutState {
         self.available_width = None;
         self.available_text_layout = None;
         self.available_layout_kind = None;
+        self.last_finalized_width = None;
+    }
+
+    #[inline]
+    pub(crate) fn needs_finalize_for_width(&self, width: f32) -> bool {
+        self.text_layout.is_some()
+            && self.last_finalized_width.map(f32::to_bits) != Some(width.to_bits())
     }
 
     /// Returns the base text layout before overflow-specific derivation.
@@ -398,17 +425,23 @@ impl TextLayoutState {
         ) {
             return match self.ellipsis_plan(width_constraint) {
                 None => self.text_layout.as_ref().unwrap().size(),
-                Some((AvailableLayoutKind::SingleLine { byte_end }, _)) => {
+                Some((kind @ AvailableLayoutKind::SingleLine { byte_end }, _)) => {
                     let text = self.text_layout.as_ref().unwrap().text()[..byte_end].to_string();
-                    self.build_layout(&text).size()
+                    let layout = self.build_layout(&text);
+                    let size = layout.size();
+                    self.last_measured_layout = Some((None, kind, layout));
+                    size
                 }
-                Some((AvailableLayoutKind::Ellipsis { byte_end, dots }, _)) => {
+                Some((kind @ AvailableLayoutKind::Ellipsis { byte_end, dots }, _)) => {
                     let text = Self::ellipsis_text(
                         self.text_layout.as_ref().unwrap().text(),
                         byte_end,
                         dots,
                     );
-                    self.build_layout(&text).size()
+                    let layout = self.build_layout(&text);
+                    let size = layout.size();
+                    self.last_measured_layout = Some((None, kind, layout));
+                    size
                 }
                 _ => unreachable!(),
             };
@@ -423,7 +456,13 @@ impl TextLayoutState {
             TextOverflow::Wrap { .. } => {
                 let mut layout = text_layout.clone();
                 layout.set_size(available_width, f32::MAX);
-                layout.size()
+                let size = layout.size();
+                self.last_measured_layout = Some((
+                    Some(available_width.to_bits()),
+                    AvailableLayoutKind::Wrapped,
+                    layout,
+                ));
+                size
             }
             _ => peniko::kurbo::Size::new(available_width as f64, text_layout.size().height),
         }
@@ -435,6 +474,9 @@ impl TextLayoutState {
     /// [`TextOverflowChanged`] event when the overflowing state changes.
     pub fn finalize_for_width(&mut self, final_width: f32) {
         if self.text_layout.is_none() {
+            return;
+        }
+        if self.last_finalized_width.map(f32::to_bits) == Some(final_width.to_bits()) {
             return;
         }
 
@@ -467,21 +509,29 @@ impl TextLayoutState {
                             || self.available_text_layout.is_none()
                             || self.text_align.is_some();
                         if needs_rebuild {
-                            let new_text = match next_kind {
-                                AvailableLayoutKind::SingleLine { byte_end } => {
-                                    self.text_layout.as_ref().unwrap().text()[..byte_end]
-                                        .to_string()
-                                }
-                                AvailableLayoutKind::Ellipsis { byte_end, dots } => {
-                                    Self::ellipsis_text(
-                                        self.text_layout.as_ref().unwrap().text(),
-                                        byte_end,
-                                        dots,
-                                    )
-                                }
-                                _ => unreachable!(),
+                            let mut layout = if self
+                                .last_measured_layout
+                                .as_ref()
+                                .is_some_and(|(w, k, _)| w.is_none() && *k == next_kind)
+                            {
+                                self.last_measured_layout.take().unwrap().2
+                            } else {
+                                let new_text = match next_kind {
+                                    AvailableLayoutKind::SingleLine { byte_end } => {
+                                        self.text_layout.as_ref().unwrap().text()[..byte_end]
+                                            .to_string()
+                                    }
+                                    AvailableLayoutKind::Ellipsis { byte_end, dots } => {
+                                        Self::ellipsis_text(
+                                            self.text_layout.as_ref().unwrap().text(),
+                                            byte_end,
+                                            dots,
+                                        )
+                                    }
+                                    _ => unreachable!(),
+                                };
+                                self.build_layout(&new_text)
                             };
-                            let mut layout = self.build_layout(&new_text);
                             if self.text_align.is_some() {
                                 layout.set_size(final_width, f32::MAX);
                             }
@@ -516,8 +566,17 @@ impl TextLayoutState {
             } else if self.available_width != Some(final_width) {
                 match self.text_overflow {
                     TextOverflow::Wrap { .. } => {
-                        let mut layout = text_layout.clone();
-                        layout.set_size(final_width, f32::MAX);
+                        let layout =
+                            if self.last_measured_layout.as_ref().is_some_and(|(w, k, _)| {
+                                *w == Some(final_width.to_bits())
+                                    && *k == AvailableLayoutKind::Wrapped
+                            }) {
+                                self.last_measured_layout.take().unwrap().2
+                            } else {
+                                let mut layout = text_layout.clone();
+                                layout.set_size(final_width, f32::MAX);
+                                layout
+                            };
                         self.available_text_layout = Some(layout);
                         self.available_layout_kind = Some(AvailableLayoutKind::Wrapped);
                         self.available_width = Some(final_width);
@@ -532,6 +591,7 @@ impl TextLayoutState {
 
         let overflow_changed = self.last_overflow_state != Some(overflows);
         self.last_overflow_state = Some(overflows);
+        self.last_finalized_width = Some(final_width);
 
         if overflow_changed && let Some(id) = self.view_id {
             id.route_event(
