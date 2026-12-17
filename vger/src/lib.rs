@@ -1,7 +1,7 @@
 mod embolden;
 
 use std::cell::RefCell;
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::hash::{Hash, Hasher};
 use std::mem;
 use std::sync::Arc;
 use std::sync::mpsc::sync_channel;
@@ -18,6 +18,7 @@ use peniko::{
     BrushRef, Color, GradientKind,
     kurbo::{Affine, Point, Rect, Shape},
 };
+use rustc_hash::{FxHashMap, FxHasher};
 use swash::FontRef;
 use swash::scale::ScaleContext;
 use wgpu::{
@@ -29,6 +30,10 @@ thread_local! {
     /// Thread-local so the `FnOnce` closure passed to `Vger::render_glyph` can
     /// borrow it without conflicting with the `&mut self` borrow on [`VgerRenderer`].
     static SCALE_CONTEXT: RefCell<ScaleContext> = RefCell::new(ScaleContext::new());
+    /// Caches `(font_blob_id, font_index) -> (valid_font, has_color_strikes)` so
+    /// `draw_glyphs` does not re-parse `FontRef::from_index` on every glyph run hit.
+    static FONT_INFO_CACHE: RefCell<FxHashMap<(u64, u32), (bool, bool)>> =
+        RefCell::new(FxHashMap::default());
 }
 
 pub struct VgerRenderer {
@@ -42,6 +47,11 @@ pub struct VgerRenderer {
     scale: f64,
     transform: Affine,
     clips: Clips,
+    /// Last scissor pushed to `self.vger` in the current frame (`None` = uninitialized,
+    /// `Some(None)` = no scissor, `Some(Some(rr))` = scissored to `rr`).
+    last_scissor: Option<Option<RoundedRect>>,
+    /// Per-frame deduplication cache for solid `PaintIndex` entries in `vger`.
+    solid_paints: FxHashMap<[u32; 4], PaintIndex>,
     /// The opacity of the layers pushed so far, multiplied together, with
     /// the product before each push. vger draws straight to its target and
     /// has no layers to composite, so a layer's alpha is multiplied into
@@ -125,6 +135,8 @@ impl VgerRenderer {
             config,
             transform: Affine::IDENTITY,
             clips: Clips::default(),
+            last_scissor: None,
+            solid_paints: FxHashMap::default(),
             alpha: 1.0,
             alphas: Vec::new(),
             capture: false,
@@ -135,8 +147,8 @@ impl VgerRenderer {
 
     pub fn resize(&mut self, width: u32, height: u32, scale: f64) {
         if width != self.config.width || height != self.config.height {
-            self.config.width = width;
-            self.config.height = height;
+            self.config.width = width.max(1);
+            self.config.height = height.max(1);
             self.surface.configure(&self.device, &self.config);
         }
         self.scale = scale;
@@ -164,11 +176,34 @@ impl VgerRenderer {
         (scale_x, scale_y, uniform)
     }
 
+    #[inline]
+    fn active_clip_rect(&self) -> Rect {
+        let surface_rect = Rect::new(
+            0.0,
+            0.0,
+            self.config.width as f64,
+            self.config.height as f64,
+        );
+        match self.clips.current() {
+            Some(clip) => clip.rect().intersect(surface_rect),
+            None => surface_rect,
+        }
+    }
+
     fn brush_to_paint<'b>(&mut self, brush: impl Into<BrushRef<'b>>) -> Option<PaintIndex> {
         let alpha = self.alpha;
         let vger_color = |color: Color| vger_color(color.multiply_alpha(alpha));
         let paint = match brush.into() {
-            BrushRef::Solid(color) => self.vger.color_paint(vger_color(color)),
+            BrushRef::Solid(color) => {
+                let c = vger_color(color);
+                let key = [c.r.to_bits(), c.g.to_bits(), c.b.to_bits(), c.a.to_bits()];
+                if let Some(&idx) = self.solid_paints.get(&key) {
+                    return Some(idx);
+                }
+                let idx = self.vger.color_paint(c);
+                self.solid_paints.insert(key, idx);
+                idx
+            }
             BrushRef::Gradient(g) => match g.kind {
                 GradientKind::Linear(LinearGradientPosition { start, end }) => {
                     let mut stops = g.stops.iter();
@@ -209,12 +244,12 @@ impl VgerRenderer {
         height: u32,
         rgba: impl FnOnce() -> Option<Vec<u8>>,
     ) {
-        let mut hasher = DefaultHasher::new();
+        let mut hasher = FxHasher::default();
         kind.hash(&mut hasher);
         hash.hash(&mut hasher);
         let paint = self
-            .vger
-            .color_paint(vger_color(Color::WHITE.multiply_alpha(self.alpha)));
+            .brush_to_paint(Color::WHITE)
+            .expect("solid white paint");
         self.vger.render_glyph(
             x,
             y,
@@ -267,6 +302,10 @@ impl VgerRenderer {
 
     /// Points vger's one scissor at `clip`, in device pixels, or lifts it.
     fn set_scissor(&mut self, clip: Option<RoundedRect>) {
+        if self.last_scissor == Some(clip) {
+            return;
+        }
+        self.last_scissor = Some(clip);
         let Some(clip) = clip else {
             self.vger.reset_scissor();
             return;
@@ -398,6 +437,8 @@ impl Renderer for VgerRenderer {
 
         self.transform = Affine::IDENTITY;
         self.clips.clear();
+        self.last_scissor = Some(None);
+        self.solid_paints.clear();
         self.alpha = 1.0;
         self.alphas.clear();
         self.vger
@@ -410,59 +451,92 @@ impl Renderer for VgerRenderer {
         brush: impl Into<BrushRef<'b>>,
         stroke: &'s Stroke,
     ) {
+        let bounds = self.active_clip_rect();
+        if bounds.width() <= 0.0 || bounds.height() <= 0.0 {
+            return;
+        }
         let (_, _, scale) = self.scale_components();
-        let paint = match self.brush_to_paint(brush) {
-            Some(paint) => paint,
-            None => return,
-        };
         let width = (stroke.width * scale).round() as f32;
+        let pad = width as f64 + 2.0;
         if let Some(rect) = shape.as_rect() {
-            let min = rect.origin();
-            let max = min + rect.size().to_vec2();
-            self.vger.stroke_rect(
-                self.vger_point(min),
-                self.vger_point(max),
-                0.0,
-                width,
-                paint,
-            );
+            let p0 = self.vger_point(rect.origin());
+            let p1 = self.vger_point(rect.origin() + rect.size().to_vec2());
+            let (min_x, max_x) = (p0.x.min(p1.x) as f64, p0.x.max(p1.x) as f64);
+            let (min_y, max_y) = (p0.y.min(p1.y) as f64, p0.y.max(p1.y) as f64);
+            if max_x + pad < bounds.x0
+                || max_y + pad < bounds.y0
+                || min_x - pad > bounds.x1
+                || min_y - pad > bounds.y1
+            {
+                return;
+            }
+            let Some(paint) = self.brush_to_paint(brush) else {
+                return;
+            };
+            self.vger.stroke_rect(p0, p1, 0.0, width, paint);
             return;
         } else if let Some(rect) = shape.as_rounded_rect() {
             if rect.radii().top_left == rect.radii().top_right
                 && rect.radii().top_left == rect.radii().bottom_left
                 && rect.radii().top_left == rect.radii().bottom_right
             {
-                let min = rect.origin();
-                let max = min + rect.rect().size().to_vec2();
+                let p0 = self.vger_point(rect.origin());
+                let p1 = self.vger_point(rect.origin() + rect.rect().size().to_vec2());
+                let (min_x, max_x) = (p0.x.min(p1.x) as f64, p0.x.max(p1.x) as f64);
+                let (min_y, max_y) = (p0.y.min(p1.y) as f64, p0.y.max(p1.y) as f64);
+                if max_x + pad < bounds.x0
+                    || max_y + pad < bounds.y0
+                    || min_x - pad > bounds.x1
+                    || min_y - pad > bounds.y1
+                {
+                    return;
+                }
+                let Some(paint) = self.brush_to_paint(brush) else {
+                    return;
+                };
                 let radius = (rect.radii().top_left * scale) as f32;
-                self.vger.stroke_rect(
-                    self.vger_point(min),
-                    self.vger_point(max),
-                    radius,
-                    width,
-                    paint,
-                );
+                self.vger.stroke_rect(p0, p1, radius, width, paint);
                 return;
             }
         } else if let Some(line) = shape.as_line() {
-            self.vger.stroke_segment(
-                self.vger_point(line.p0),
-                self.vger_point(line.p1),
-                width,
-                paint,
-            );
+            let p0 = self.vger_point(line.p0);
+            let p1 = self.vger_point(line.p1);
+            let (min_x, max_x) = (p0.x.min(p1.x) as f64, p0.x.max(p1.x) as f64);
+            let (min_y, max_y) = (p0.y.min(p1.y) as f64, p0.y.max(p1.y) as f64);
+            if max_x + pad < bounds.x0
+                || max_y + pad < bounds.y0
+                || min_x - pad > bounds.x1
+                || min_y - pad > bounds.y1
+            {
+                return;
+            }
+            let Some(paint) = self.brush_to_paint(brush) else {
+                return;
+            };
+            self.vger.stroke_segment(p0, p1, width, paint);
             return;
         } else if let Some(circle) = shape.as_circle() {
-            self.vger.stroke_arc(
-                self.vger_point(circle.center),
-                (circle.radius * scale) as f32,
-                width,
-                0.0,
-                std::f32::consts::PI,
-                paint,
-            );
+            let center = self.vger_point(circle.center);
+            let r = (circle.radius * scale) as f32;
+            let r_pad = r as f64 + pad;
+            if (center.x as f64) + r_pad < bounds.x0
+                || (center.y as f64) + r_pad < bounds.y0
+                || (center.x as f64) - r_pad > bounds.x1
+                || (center.y as f64) - r_pad > bounds.y1
+            {
+                return;
+            }
+            let Some(paint) = self.brush_to_paint(brush) else {
+                return;
+            };
+            self.vger
+                .stroke_arc(center, r, width, 0.0, std::f32::consts::PI, paint);
             return;
         }
+
+        let Some(paint) = self.brush_to_paint(brush) else {
+            return;
+        };
 
         for segment in shape.path_segments(0.001) {
             match segment {
@@ -502,27 +576,62 @@ impl Renderer for VgerRenderer {
     }
 
     fn fill<'b>(&mut self, path: &impl Shape, brush: impl Into<BrushRef<'b>>, blur_radius: f64) {
+        let bounds = self.active_clip_rect();
+        if bounds.width() <= 0.0 || bounds.height() <= 0.0 {
+            return;
+        }
         let (_, _, scale) = self.scale_components();
-        let paint = match self.brush_to_paint(brush) {
-            Some(paint) => paint,
-            None => return,
-        };
+        let pad = blur_radius * scale * 3.0 + 2.0;
         if let Some(rect) = path.as_rect() {
-            self.vger.fill_rect(
-                self.vger_rect(rect),
-                0.0,
-                paint,
-                (blur_radius * scale) as f32,
+            let vrect = self.vger_rect(rect);
+            let (min_x, max_x) = (
+                vrect.min_x().min(vrect.max_x()) as f64,
+                vrect.min_x().max(vrect.max_x()) as f64,
             );
+            let (min_y, max_y) = (
+                vrect.min_y().min(vrect.max_y()) as f64,
+                vrect.min_y().max(vrect.max_y()) as f64,
+            );
+            if max_x + pad < bounds.x0
+                || max_y + pad < bounds.y0
+                || min_x - pad > bounds.x1
+                || min_y - pad > bounds.y1
+            {
+                return;
+            }
+            let Some(paint) = self.brush_to_paint(brush) else {
+                return;
+            };
+            self.vger
+                .fill_rect(vrect, 0.0, paint, (blur_radius * scale) as f32);
             return;
         } else if let Some(rect) = path.as_rounded_rect() {
             if rect.radii().top_left == rect.radii().top_right
                 && rect.radii().top_left == rect.radii().bottom_left
                 && rect.radii().top_left == rect.radii().bottom_right
             {
+                let vrect = self.vger_rect(rect.rect());
+                let (min_x, max_x) = (
+                    vrect.min_x().min(vrect.max_x()) as f64,
+                    vrect.min_x().max(vrect.max_x()) as f64,
+                );
+                let (min_y, max_y) = (
+                    vrect.min_y().min(vrect.max_y()) as f64,
+                    vrect.min_y().max(vrect.max_y()) as f64,
+                );
+                if max_x + pad < bounds.x0
+                    || max_y + pad < bounds.y0
+                    || min_x - pad > bounds.x1
+                    || min_y - pad > bounds.y1
+                {
+                    return;
+                }
+                let Some(paint) = self.brush_to_paint(brush) else {
+                    return;
+                };
                 // Use `fill_rect` for uniform radii
                 self.vger.fill_rect(
-                    self.vger_rect(rect.rect()),
+                    vrect,
                     (rect.radii().top_left * scale) as f32,
                     paint,
                     (blur_radius * scale) as f32,
@@ -530,13 +639,26 @@ impl Renderer for VgerRenderer {
                 return;
             }
         } else if let Some(circle) = path.as_circle() {
-            self.vger.fill_circle(
-                self.vger_point(circle.center),
-                (circle.radius * scale) as f32,
-                paint,
-            );
+            let center = self.vger_point(circle.center);
+            let r = (circle.radius * scale) as f32;
+            let r_pad = r as f64 + 2.0;
+            if (center.x as f64) + r_pad < bounds.x0
+                || (center.y as f64) + r_pad < bounds.y0
+                || (center.x as f64) - r_pad > bounds.x1
+                || (center.y as f64) - r_pad > bounds.y1
+            {
+                return;
+            }
+            let Some(paint) = self.brush_to_paint(brush) else {
+                return;
+            };
+            self.vger.fill_circle(center, r, paint);
             return;
         }
+
+        let Some(paint) = self.brush_to_paint(brush) else {
+            return;
+        };
 
         let mut first = true;
         for segment in path.path_segments(0.001) {
@@ -582,26 +704,48 @@ impl Renderer for VgerRenderer {
         props: &GlyphRunProps<'a>,
         glyphs: impl Iterator<Item = Glyph> + 'a,
     ) {
+        let bounds = self.active_clip_rect();
+        if bounds.width() <= 0.0 || bounds.height() <= 0.0 {
+            return;
+        }
+        if !matches!(props.brush, peniko::Brush::Solid(_)) {
+            return;
+        }
+
         let font = &props.font;
         let coeffs = props.transform.as_coeffs();
         let pos = self.device_transform() * (origin + Point::new(coeffs[4], coeffs[5]).to_vec2());
         // This assumes that text is axis-aligned.
         let (_, _, scale) = self.scale_components();
+        let scale_f32 = scale as f32;
+
+        let (valid_font, bitmaps) = FONT_INFO_CACHE.with(|cache| {
+            let key = (font.data.id(), font.index);
+            if let Some(&info) = cache.borrow().get(&key) {
+                return info;
+            }
+            let info = match FontRef::from_index(font.data.data(), font.index as usize) {
+                Some(font_ref) => (true, font_ref.color_strikes().next().is_some()),
+                None => (false, false),
+            };
+            let mut cache = cache.borrow_mut();
+            if cache.len() >= 256 {
+                cache.clear();
+            }
+            cache.insert(key, info);
+            info
+        });
+        if !valid_font {
+            return;
+        }
 
         let clip = self.clips.current().map(|clip| clip.rect());
-        let Some(font_ref) = FontRef::from_index(font.data.data(), font.index as usize) else {
-            return;
-        };
         let font_key = glyph_font_key(
             font.data.id(),
             font.index,
             props.normalized_coords,
             props.hint,
         );
-        let _color = match &props.brush {
-            peniko::Brush::Solid(color) => Color::from(*color),
-            _ => return,
-        };
         let Some(paint) = self.brush_to_paint(props.brush) else {
             return;
         };
@@ -609,35 +753,40 @@ impl Renderer for VgerRenderer {
             .glyph_transform
             .map(|transform| transform.as_coeffs()[0].atan().to_degrees() as f32);
         let embolden = scaled_embolden_strength(self.font_embolden, scale);
-        let bitmaps = font_ref.color_strikes().next().is_some();
-        let raster = GlyphRaster {
-            font: font_ref,
-            size: props.font_size * scale as f32,
-            hint: props.hint,
-            coords: props.normalized_coords,
-            embolden,
-            skew,
+        let scaled_size_f32 = props.font_size * scale_f32;
+        let scaled_font_size = scaled_size_f32.round() as u32;
+        let synthesis_bits = skew.unwrap_or(0.0).to_bits() & 0xFFFF_FFFE;
+        let pos_x = pos.x as f32;
+        let pos_y = pos.y as f32;
+
+        let margin = (scaled_size_f32 * 2.5).max(8.0);
+        let min_x = bounds.x0 as f32 - margin;
+        let min_y = bounds.y0 as f32 - margin;
+        let max_y = bounds.y1 as f32 + margin;
+        let max_x = match clip {
+            Some(rect) => (rect.x1 as f32).min(self.config.width as f32 + margin),
+            None => self.config.width as f32 + margin,
         };
 
-        for glyph in glyphs {
-            let glyph_x = pos.x as f32 + glyph.x * scale as f32;
-            let glyph_y = pos.y as f32 + glyph.y * scale as f32;
+        let mut font_ref_cache: Option<FontRef<'_>> = None;
 
-            if let Some(rect) = clip
-                && (glyph_x as f64) > rect.x1
-            {
+        for glyph in glyphs {
+            let glyph_x = pos_x + glyph.x * scale_f32;
+            let glyph_y = pos_y + glyph.y * scale_f32;
+
+            if glyph_x > max_x {
                 break;
             }
+            if glyph_x < min_x || glyph_y < min_y || glyph_y > max_y {
+                continue;
+            }
 
-            let scaled_font_size = (props.font_size * scale as f32).round() as u32;
             let (x, y, x_bin) = if bitmaps {
                 bitmap_raster_position(glyph_x, glyph_y)
             } else {
                 glyph_raster_position(glyph_x, glyph_y)
             };
             let glyph_id = glyph.id as u16;
-
-            let synthesis_bits = skew.unwrap_or(0.0).to_bits() & 0xFFFF_FFFE;
 
             self.vger.render_glyph(
                 x,
@@ -647,13 +796,31 @@ impl Renderer for VgerRenderer {
                 scaled_font_size,
                 (x_bin, 0),
                 synthesis_bits,
-                || raster.rasterize(glyph_id, x_bin),
+                || {
+                    let font_ref = *font_ref_cache.get_or_insert_with(|| {
+                        FontRef::from_index(font.data.data(), font.index as usize)
+                            .expect("validated font ref")
+                    });
+                    let raster = GlyphRaster {
+                        font: font_ref,
+                        size: scaled_size_f32,
+                        hint: props.hint,
+                        coords: props.normalized_coords,
+                        embolden,
+                        skew,
+                    };
+                    raster.rasterize(glyph_id, x_bin)
+                },
                 paint,
             );
         }
     }
 
     fn draw_img(&mut self, img: Img<'_>, rect: Rect) {
+        let bounds = self.active_clip_rect();
+        if bounds.width() <= 0.0 || bounds.height() <= 0.0 {
+            return;
+        }
         let transform = self.device_transform().as_coeffs();
         let (scale_x, scale_y, _) = self.scale_components();
 
@@ -666,6 +833,14 @@ impl Renderer for VgerRenderer {
 
         let width = (rect.width() * scale_x.abs()).round().max(1.0) as u32;
         let height = (rect.height() * scale_y.abs()).round().max(1.0) as u32;
+
+        if (x + width as f32) < bounds.x0 as f32
+            || (y + height as f32) < bounds.y0 as f32
+            || x > bounds.x1 as f32
+            || y > bounds.y1 as f32
+        {
+            return;
+        }
 
         if self.alpha < 1.0 {
             // vger's image draw takes no paint. Its glyph draw does, and
@@ -708,6 +883,10 @@ impl Renderer for VgerRenderer {
         rect: Rect,
         brush: Option<impl Into<BrushRef<'b>>>,
     ) {
+        let bounds = self.active_clip_rect();
+        if bounds.width() <= 0.0 || bounds.height() <= 0.0 {
+            return;
+        }
         let transform = self.device_transform().as_coeffs();
         let (scale_x, scale_y, _) = self.scale_components();
 
@@ -720,6 +899,14 @@ impl Renderer for VgerRenderer {
 
         let width = (rect.width() * scale_x.abs()).round().max(1.0) as u32;
         let height = (rect.height() * scale_y.abs()).round().max(1.0) as u32;
+
+        if (x + width as f32) < bounds.x0 as f32
+            || (y + height as f32) < bounds.y0 as f32
+            || x > bounds.x1 as f32
+            || y > bounds.y1 as f32
+        {
+            return;
+        }
 
         let paint = brush.and_then(|b| self.brush_to_paint(b));
         let rasterize = || {
@@ -798,13 +985,14 @@ impl Renderer for VgerRenderer {
                 }
                 _ => return None,
             };
-            let texture_view = frame
+
+            let view = frame
                 .texture
                 .create_view(&wgpu::TextureViewDescriptor::default());
+
             let desc = wgpu::RenderPassDescriptor {
-                label: None,
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &texture_view,
+                    view: &view,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
@@ -812,9 +1000,7 @@ impl Renderer for VgerRenderer {
                     },
                     depth_slice: None,
                 })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
+                ..Default::default()
             };
 
             self.vger.encode(&desc);
@@ -823,13 +1009,6 @@ impl Renderer for VgerRenderer {
         }
     }
 
-    /// Fades what is drawn until the matching [`pop_layer`] by `alpha`.
-    ///
-    /// vger has no layers, so the blend mode and the clip are ignored and
-    /// the contents are not flattened first: where two children inside a
-    /// faded view overlap, the one behind shows through.
-    ///
-    /// [`pop_layer`]: Renderer::pop_layer
     fn push_layer(
         &mut self,
         _blend: impl Into<peniko::BlendMode>,
@@ -879,7 +1058,7 @@ fn scaled_embolden_strength(font_embolden: f32, scale: f64) -> f32 {
 /// which every weight and optical size of a variable font does the same;
 /// and hinting.
 fn glyph_font_key(blob_id: u64, index: u32, coords: &[NormalizedCoord], hint: bool) -> u64 {
-    let mut hasher = DefaultHasher::new();
+    let mut hasher = FxHasher::default();
     blob_id.hash(&mut hasher);
     index.hash(&mut hasher);
     coords.hash(&mut hasher);
@@ -1063,8 +1242,7 @@ mod tests {
     use swash::FontRef;
 
     use super::{
-        Clips, GlyphRaster, bitmap_raster_position, glyph_font_key, glyph_raster_position,
-        scaled_embolden_strength,
+        Clips, GlyphRaster, glyph_font_key, glyph_raster_position, scaled_embolden_strength,
     };
 
     const FIRA_SANS: &[u8] = include_bytes!("../../examples/webgpu/fonts/FiraSans-Medium.ttf");
