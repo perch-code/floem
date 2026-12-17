@@ -203,6 +203,16 @@ impl WindowState {
         let box_tree = VIEW_STORAGE.with_borrow_mut(|s| s.box_tree(root_view_id));
         let layout_tree = VIEW_STORAGE.with_borrow_mut(|s| s.taffy.clone());
         let root_layout_node = root_view_id.taffy_node();
+        let _ = layout_tree.borrow_mut().set_style(
+            root_layout_node,
+            taffy::style::Style {
+                size: taffy::prelude::Size {
+                    width: taffy::style::Dimension::percent(1.0),
+                    height: taffy::style::Dimension::percent(1.0),
+                },
+                ..Default::default()
+            },
+        );
 
         Self {
             root_layout_node,
@@ -333,13 +343,68 @@ impl WindowState {
         if !exists {
             return;
         }
-        // Invalidate hit test cache since view tree is changing
+        // Invalidate hit test cache once for the entire removed subtree.
         clear_hit_test_cache();
 
-        let children = id.children();
-        for child in children {
-            self.remove_view(child);
+        let mut removed_ids: FxHashSet<ViewId> = FxHashSet::default();
+        let mut removed_elements: FxHashSet<ElementId> = FxHashSet::default();
+        let mut touched_listener_keys: FxHashSet<crate::event::listener::EventListenerKey> =
+            FxHashSet::default();
+
+        self.remove_view_inner(
+            id,
+            true,
+            &mut removed_ids,
+            &mut removed_elements,
+            &mut touched_listener_keys,
+        );
+
+        // Batch-prune all removed listeners in a single linear pass per touched key
+        // instead of O(removed * listeners) per-node retains.
+        for key in touched_listener_keys {
+            if let Some(ids) = self.listeners.get_mut(&key) {
+                ids.retain(|v| !removed_ids.contains(v));
+            }
         }
+        if !self.pointer_capture_target.is_empty() {
+            self.pointer_capture_target
+                .retain(|(_, v)| !removed_elements.contains(v));
+        }
+        if !self.pending_pointer_capture_target.is_empty() {
+            self.pending_pointer_capture_target
+                .retain(|(_, v)| !removed_elements.contains(v));
+        }
+        self.needs_box_tree_commit = true;
+    }
+
+    fn remove_view_inner(
+        &mut self,
+        id: ViewId,
+        is_root: bool,
+        removed_ids: &mut FxHashSet<ViewId>,
+        removed_elements: &mut FxHashSet<ElementId>,
+        touched_listener_keys: &mut FxHashSet<crate::event::listener::EventListenerKey>,
+    ) {
+        let children = VIEW_STORAGE.with_borrow(|s| {
+            if !s.view_ids.contains_key(id) {
+                return None;
+            }
+            Some(s.children.get(id).cloned().unwrap_or_default())
+        });
+        let Some(children) = children else {
+            return;
+        };
+
+        for child in children {
+            self.remove_view_inner(
+                child,
+                false,
+                removed_ids,
+                removed_elements,
+                touched_listener_keys,
+            );
+        }
+
         let view_state = id.state();
 
         let cleanup_listeners = view_state.borrow().cleanup_listeners.borrow().clone();
@@ -347,42 +412,45 @@ impl WindowState {
             action();
         }
 
-        let node = view_state.borrow().layout_id;
-        let taffy = id.taffy();
-        let mut taffy = taffy.borrow_mut();
+        let (node, this_element_id, keys) = {
+            let vs = view_state.borrow();
+            (
+                vs.layout_id,
+                vs.element_id,
+                vs.registered_listener_keys.clone(),
+            )
+        };
 
-        let children = taffy.children(node);
-        if let Ok(children) = children {
-            for child in children {
-                let _ = taffy.remove(child);
+        {
+            let taffy = id.taffy();
+            let mut taffy = taffy.borrow_mut();
+            if let Ok(taffy_children) = taffy.children(node) {
+                for child in taffy_children {
+                    let _ = taffy.remove(child);
+                }
             }
+            let _ = taffy.remove(node);
         }
-        let _ = taffy.remove(node);
 
-        let box_tree = id.box_tree();
-        // Remove from box tree first
-        let this_element_id = id.get_element_id();
-        box_tree.borrow_mut().remove(this_element_id.0);
-        self.needs_box_tree_commit = true;
-        id.remove();
-        self.fixed_elements.remove(&id);
-        let keys = view_state.borrow().registered_listener_keys.clone();
+        id.box_tree().borrow_mut().remove(this_element_id.0);
+        id.remove_inner(is_root);
+
+        removed_ids.insert(id);
+        if !self.pointer_capture_target.is_empty()
+            || !self.pending_pointer_capture_target.is_empty()
+        {
+            removed_elements.insert(this_element_id);
+        }
         for key in keys {
-            if let Some(ids) = self.listeners.get_mut(&key) {
-                ids.retain(|&v| v != id);
-            }
+            touched_listener_keys.insert(key);
         }
+
+        self.fixed_elements.remove(&id);
         self.style_dirty.remove(&id);
         self.responsive_selector_views.remove(&id);
         self.disabled_selector_views.remove(&id);
         self.selected_selector_views.remove(&id);
         self.views_needing_box_tree_update.remove(&id);
-
-        // Clean up pointer capture state for removed view
-        self.pointer_capture_target
-            .retain(|(_, v)| *v != this_element_id);
-        self.pending_pointer_capture_target
-            .retain(|(_, v)| *v != this_element_id);
     }
 
     pub fn is_hovered(&self, id: impl Into<ElementId>) -> bool {
@@ -431,19 +499,18 @@ impl WindowState {
             // Capture mode always does a full traversal and should consume all dirty entries.
             self.style_dirty.clear();
 
-            // Full traversal when capture active
-            let mut stack: SmallVec<[ViewId; 8]> = smallvec![root];
-            // stack.push(root);
-            while let Some(view_id) = stack.pop() {
-                traversal.push((view_id, StyleReason::full_recalc()));
-
-                let children = VIEW_STORAGE
-                    .with_borrow(|s| s.children.get(view_id).cloned().unwrap_or_default());
-
-                for child in children.iter().rev() {
-                    stack.push(*child);
+            // Full traversal when capture active (single borrow, zero children-Vec clones).
+            VIEW_STORAGE.with_borrow(|s| {
+                let mut stack: SmallVec<[ViewId; 64]> = smallvec![root];
+                while let Some(view_id) = stack.pop() {
+                    traversal.push((view_id, StyleReason::full_recalc()));
+                    if let Some(children) = s.children.get(view_id) {
+                        for &child in children.iter().rev() {
+                            stack.push(child);
+                        }
+                    }
                 }
-            }
+            });
         } else {
             // Number of dirty views we still need to collect
             let mut remaining = self.style_dirty.len();
@@ -452,27 +519,96 @@ impl WindowState {
                 return SmallVec::new();
             }
 
-            // DFS collecting dirty views in tree order
-            let mut stack: SmallVec<[ViewId; 8]> = smallvec![root];
-
-            while let Some(view_id) = stack.pop() {
-                if let Some(reason) = self.style_dirty.remove(&view_id) {
+            if remaining == 1 {
+                // O(depth) fast path for single dirty view (hover, focus, single-signal change).
+                let (&view_id, _) = self.style_dirty.iter().next().unwrap();
+                let reachable = VIEW_STORAGE.with_borrow(|s| {
+                    let mut cur = view_id;
+                    while cur != root {
+                        match s.parent.get(cur).and_then(|p| *p) {
+                            Some(parent) => cur = parent,
+                            None => return false,
+                        }
+                    }
+                    true
+                });
+                let reason = self.style_dirty.remove(&view_id).unwrap();
+                if reachable {
                     traversal.push((view_id, reason));
-                    remaining -= 1;
+                }
+                return traversal;
+            }
 
-                    // Early exit once all dirty views found
-                    if remaining == 0 {
-                        break;
+            VIEW_STORAGE.with_borrow(|s| {
+                if remaining <= 128 && !self.style_dirty.contains_key(&root) {
+                    // Ancestor-pruned DFS: walk up from dirty views in O(K * depth)
+                    // and only descend into branches that contain a dirty view.
+                    let mut dirty_ancestors: FxHashSet<ViewId> =
+                        FxHashSet::with_capacity_and_hasher(remaining * 8, Default::default());
+                    for &dirty_id in self.style_dirty.keys() {
+                        let mut cur = dirty_id;
+                        let mut chain: SmallVec<[ViewId; 32]> = SmallVec::new();
+                        let mut reached = false;
+                        while cur != root {
+                            if dirty_ancestors.contains(&cur) {
+                                reached = true;
+                                break;
+                            }
+                            chain.push(cur);
+                            match s.parent.get(cur).and_then(|p| *p) {
+                                Some(parent) => cur = parent,
+                                None => break,
+                            }
+                        }
+                        if cur == root {
+                            reached = true;
+                            dirty_ancestors.insert(root);
+                        }
+                        if reached {
+                            for id in chain {
+                                dirty_ancestors.insert(id);
+                            }
+                        }
+                    }
+
+                    if dirty_ancestors.contains(&root) {
+                        let mut stack: SmallVec<[ViewId; 64]> = smallvec![root];
+                        while let Some(view_id) = stack.pop() {
+                            if let Some(reason) = self.style_dirty.remove(&view_id) {
+                                traversal.push((view_id, reason));
+                                remaining -= 1;
+                                if remaining == 0 {
+                                    break;
+                                }
+                            }
+                            if let Some(children) = s.children.get(view_id) {
+                                for &child in children.iter().rev() {
+                                    if dirty_ancestors.contains(&child) {
+                                        stack.push(child);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    // Full DFS with a single VIEW_STORAGE borrow and zero children-Vec clones.
+                    let mut stack: SmallVec<[ViewId; 64]> = smallvec![root];
+                    while let Some(view_id) = stack.pop() {
+                        if let Some(reason) = self.style_dirty.remove(&view_id) {
+                            traversal.push((view_id, reason));
+                            remaining -= 1;
+                            if remaining == 0 {
+                                break;
+                            }
+                        }
+                        if let Some(children) = s.children.get(view_id) {
+                            for &child in children.iter().rev() {
+                                stack.push(child);
+                            }
+                        }
                     }
                 }
-
-                let children = VIEW_STORAGE
-                    .with_borrow(|s| s.children.get(view_id).cloned().unwrap_or_default());
-
-                for child in children.iter().rev() {
-                    stack.push(*child);
-                }
-            }
+            });
 
             if remaining > 0 {
                 // Some dirty views were not reachable from this window root.
@@ -752,12 +888,9 @@ impl WindowState {
 
     pub fn compute_layout(&mut self) {
         let mut measure_context = MeasureCx::default();
-        let _ = self.root_view_id.taffy().borrow_mut().set_style(
-            self.root_layout_node,
-            crate::style::Style::new().size_full().to_taffy_style(),
-        );
-
-        self.apply_fixed_element_styles();
+        if !self.fixed_elements.is_empty() {
+            self.apply_fixed_element_styles();
+        }
 
         let _ = self
             .root_view_id
@@ -854,13 +987,13 @@ impl WindowState {
     /// transforms, damage, and hit-testing consistency.
     pub fn update_box_tree_from_layout(&mut self) {
         self.invalidate_focus_nav_cache();
-        let box_tree = self.box_tree.clone();
-        let layout_tree = self.layout_tree.clone();
+        let taffy = self.layout_tree.borrow();
+        let mut box_tree = self.box_tree.borrow_mut();
         VIEW_STORAGE.with_borrow(|s| {
             compute_absolute_transforms_and_boxes(
                 s,
-                layout_tree,
-                box_tree,
+                &taffy,
+                &mut box_tree,
                 self.root_layout_node,
                 Vec2::ZERO, // parent_scroll - root has no parent scroll
             );
@@ -899,13 +1032,25 @@ impl WindowState {
                             Vec2::ZERO
                         };
 
-                    let props = compute_view_box_properties(s, view_id, layout, parent_scroll);
+                    let props =
+                        compute_view_box_properties(s, view_id, layout, parent_scroll);
 
                     // Update box tree
                     let mut box_tree = self.box_tree.borrow_mut();
                     box_tree.set_local_bounds(props.element_id.0, props.local_rect);
                     box_tree.set_local_clip(props.element_id.0, props.clip);
                     box_tree.set_local_transform(props.element_id.0, props.local_transform);
+
+                    let mut st = state.borrow_mut();
+                    st.last_box_sync = Some((
+                        layout.location.x.to_bits(),
+                        layout.location.y.to_bits(),
+                        layout.size.width.to_bits(),
+                        layout.size.height.to_bits(),
+                        parent_scroll.x.to_bits(),
+                        parent_scroll.y.to_bits(),
+                    ));
+                    st.box_props_dirty = false;
                 }
             }
         });
@@ -1001,30 +1146,34 @@ impl WindowState {
             self.drag_tracker.active_drag = None;
         }
 
-        let mut dirty_rects = Vec::new();
+        let mut dirty_rects = self.box_tree.borrow_mut().commit().dirty_rects;
 
-        // Understory now exposes only last-committed world transforms while dirty.
-        // Commit once to refresh layout-derived parent world transforms before applying
-        // overlay/fixed corrections that depend on them, then commit the corrected state.
-        dirty_rects.extend(self.box_tree.borrow_mut().commit().dirty_rects);
-
-        self.apply_overlay_parent_transforms();
-        self.apply_fixed_positioning_transforms();
-
-        dirty_rects.extend(self.box_tree.borrow_mut().commit().dirty_rects);
+        let has_overlays = VIEW_STORAGE
+            .with_borrow(|s| s.overlays.values().any(|&root| root == self.root_view_id));
+        let has_fixed = !self.fixed_elements.is_empty();
+        if has_overlays || has_fixed {
+            if has_overlays {
+                self.apply_overlay_parent_transforms();
+            }
+            if has_fixed {
+                self.apply_fixed_positioning_transforms();
+            }
+            dirty_rects.extend(self.box_tree.borrow_mut().commit().dirty_rects);
+        }
 
         let pointer = self.last_pointer;
-        for damage_rect in &dirty_rects {
-            if damage_rect.contains(pointer.0) {
-                clear_hit_test_cache();
-                let root_element_id = self.root_view_id.get_element_id();
-                crate::event::GlobalEventCx::new(
-                    self,
-                    root_element_id,
-                    Event::Window(WindowEvent::ChangeUnderCursor),
-                )
-                .route_window_event();
-            }
+        if dirty_rects
+            .iter()
+            .any(|damage_rect| damage_rect.contains(pointer.0))
+        {
+            clear_hit_test_cache();
+            let root_element_id = self.root_view_id.get_element_id();
+            crate::event::GlobalEventCx::new(
+                self,
+                root_element_id,
+                Event::Window(WindowEvent::ChangeUnderCursor),
+            )
+            .route_window_event();
         }
         if !dirty_rects.is_empty() {
             self.invalidate_focus_nav_cache();
@@ -1367,7 +1516,30 @@ impl WindowState {
     }
 
     pub fn mark_style_dirty_with(&mut self, element_id: ElementId, reason: StyleReason) {
+        use crate::style::recalc::StyleReasonFlags;
         use std::collections::hash_map::Entry;
+        // Fast-reject non-propagating per-element selector updates when this view has
+        // already been styled and does not match any of the requested selectors.
+        if element_id.is_view()
+            && reason.flags == StyleReasonFlags::SELECTOR
+            && reason.targets.is_empty()
+            && let Some(selectors) = reason.selectors
+        {
+            const LOCAL_INTERACTION_SELECTORS: StyleSelectors = StyleSelectors::HOVER
+                .union(StyleSelectors::FILE_HOVER)
+                .union(StyleSelectors::ACTIVE)
+                .union(StyleSelectors::FOCUS)
+                .union(StyleSelectors::FOCUS_VISIBLE)
+                .union(StyleSelectors::FOCUS_WITHIN);
+            if LOCAL_INTERACTION_SELECTORS.contains(selectors) {
+                let view_id = element_id.owning_id();
+                if let Some(known) = view_id.state().borrow().has_style_selectors
+                    && known.intersection(selectors).is_empty()
+                {
+                    return;
+                }
+            }
+        }
         let (view_id, reason) = self.resolve_dirty_reason(element_id, reason);
         match self.style_dirty.entry(view_id) {
             Entry::Occupied(mut e) => e.get_mut().merge(reason),
@@ -1424,7 +1596,7 @@ fn compute_view_box_properties(
     let style_transform = state_borrow
         .view_transform_props
         .affine(size, &font_size_cx);
-    let view_local_transform = style_transform * state_borrow.transform;
+    let view_transform = state_borrow.transform;
     let scroll_offset = state_borrow.child_translation;
     let clip = state_borrow
         .view_transform_props
@@ -1433,11 +1605,14 @@ fn compute_view_box_properties(
 
     drop(state_borrow);
 
-    // Compute local transform
-    let parent_transform_for_children = Affine::translate(-parent_scroll);
-    let local_transform = parent_transform_for_children
-        * Affine::translate(local_pos.to_vec2())
-        * view_local_transform;
+    // Compute local transform (fast-path pure translation, true for >99% of views)
+    let translate = Vec2::new(local_pos.x - parent_scroll.x, local_pos.y - parent_scroll.y);
+    let local_transform =
+        if style_transform == Affine::IDENTITY && view_transform == Affine::IDENTITY {
+            Affine::translate(translate)
+        } else {
+            Affine::translate(translate) * style_transform * view_transform
+        };
 
     ViewBoxProperties {
         element_id,
@@ -1450,51 +1625,55 @@ fn compute_view_box_properties(
 
 fn compute_absolute_transforms_and_boxes(
     s: &ViewStorage,
-    layout_tree: Rc<RefCell<taffy::TaffyTree<LayoutNodeCx>>>,
-    box_tree: Rc<RefCell<BoxTree>>,
+    taffy: &taffy::TaffyTree<LayoutNodeCx>,
+    box_tree: &mut BoxTree,
     node: NodeId,
     parent_scroll: Vec2,
 ) {
-    let taffy = layout_tree.borrow();
+    use taffy::TraversePartialTree;
+
     let layout = *taffy.layout(node).unwrap();
-    let children = taffy.children(node).ok().map(|c| c.to_vec());
-    drop(taffy);
 
-    if let Some(&view_id) = s.taffy_to_view.get(&node) {
-        let props = compute_view_box_properties(s, view_id, layout, parent_scroll);
+    let next_scroll = if let Some(&view_id) = s.taffy_to_view.get(&node) {
+        let sync_key = (
+            layout.location.x.to_bits(),
+            layout.location.y.to_bits(),
+            layout.size.width.to_bits(),
+            layout.size.height.to_bits(),
+            parent_scroll.x.to_bits(),
+            parent_scroll.y.to_bits(),
+        );
+        let state = s.states.get(view_id).unwrap();
+        let unchanged_scroll = {
+            let state_borrow = state.borrow();
+            if !state_borrow.box_props_dirty && state_borrow.last_box_sync == Some(sync_key) {
+                Some(state_borrow.child_translation)
+            } else {
+                None
+            }
+        };
 
-        // Update box tree
-        {
-            let mut box_tree = box_tree.borrow_mut();
+        if let Some(scroll) = unchanged_scroll {
+            scroll
+        } else {
+            let props = compute_view_box_properties(s, view_id, layout, parent_scroll);
+
+            // Update box tree
             box_tree.set_local_bounds(props.element_id.0, props.local_rect);
             box_tree.set_local_clip(props.element_id.0, props.clip);
             box_tree.set_local_transform(props.element_id.0, props.local_transform);
-        }
 
-        // Recurse with this view's scroll offset
-        if let Some(children) = children {
-            for &child in &children {
-                compute_absolute_transforms_and_boxes(
-                    s,
-                    layout_tree.clone(),
-                    box_tree.clone(),
-                    child,
-                    props.scroll_offset,
-                );
-            }
+            let mut state_mut = state.borrow_mut();
+            state_mut.last_box_sync = Some(sync_key);
+            state_mut.box_props_dirty = false;
+
+            props.scroll_offset
         }
     } else {
-        // No view for this layout node, just recurse with parent's values
-        if let Some(children) = children {
-            for &child in &children {
-                compute_absolute_transforms_and_boxes(
-                    s,
-                    layout_tree.clone(),
-                    box_tree.clone(),
-                    child,
-                    parent_scroll,
-                );
-            }
-        }
+        parent_scroll
+    };
+
+    for child in taffy.child_ids(node) {
+        compute_absolute_transforms_and_boxes(s, taffy, box_tree, child, next_scroll);
     }
 }

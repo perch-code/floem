@@ -17,6 +17,8 @@ use understory_focus::{
 };
 use winit::keyboard::KeyCode;
 
+#[cfg(debug_assertions)]
+use crate::view::VIEW_STORAGE;
 use crate::{
     BoxTree, ElementId, ElementMeta, ViewId,
     action::show_context_menu,
@@ -26,7 +28,7 @@ use crate::{
         WindowEvent, drag_state::DragEventDispatch, dropped_file::FileDragEvent, path::hit_test,
     },
     style::{StyleSelector, StyleSelectors, recalc::StyleReason},
-    view::{VIEW_STORAGE, View},
+    view::View,
     window::WindowState,
 };
 
@@ -358,6 +360,19 @@ impl<'a> GlobalEventCx<'a> {
     /// Route the original OS window event. This is the primary entry point
     /// called once per OS event from the window handle.
     pub fn route_window_event(self) {
+        // Fast-path WindowEvent::UpdatePhase when no view listens for that phase.
+        if let Event::Window(we @ WindowEvent::UpdatePhase(_)) = &self.event {
+            let keys = Event::Window(*we).listener_keys();
+            let any = keys.iter().any(|k| {
+                self.window_state
+                    .listeners
+                    .get(k)
+                    .is_some_and(|ids| !ids.is_empty())
+            });
+            if !any {
+                return;
+            }
+        }
         self.with_route_cx(|rcx| {
             let event = rcx.event.clone();
 
@@ -848,7 +863,13 @@ impl RouteCx<'_, '_> {
             // did, don't panic, just continue.
             return Outcome::Continue;
         };
-        let world_transform = world_transform.inverse();
+        let coeffs = world_transform.as_coeffs();
+        let world_transform =
+            if coeffs[0] == 1.0 && coeffs[1] == 0.0 && coeffs[2] == 0.0 && coeffs[3] == 1.0 {
+                Affine::translate((-coeffs[4], -coeffs[5]))
+            } else {
+                world_transform.inverse()
+            };
 
         let mut cx = EventCx {
             window_state: self.gcx.window_state,
@@ -953,18 +974,21 @@ impl<'a> EventCx<'a> {
             return Outcome::Continue;
         }
 
-        VIEW_STORAGE.with(|s| {
-            assert!(
-                s.try_borrow_mut().is_ok(),
-                "VIEW_STORAGE is already borrowed when calling view.event()"
+        #[cfg(debug_assertions)]
+        {
+            VIEW_STORAGE.with(|s| {
+                debug_assert!(
+                    s.try_borrow_mut().is_ok(),
+                    "VIEW_STORAGE is already borrowed when calling view.event()"
+                );
+            });
+            debug_assert!(
+                self.target.owning_id().state().try_borrow_mut().is_ok(),
+                "ViewState is already borrowed when calling view.event()"
             );
-        });
-        assert!(
-            self.target.owning_id().state().try_borrow_mut().is_ok(),
-            "ViewState is already borrowed when calling view.event()"
-        );
+        }
         let view = self.target.owning_id().view();
-        assert!(
+        debug_assert!(
             view.try_borrow_mut().is_ok(),
             "View is already borrowed when calling view.event()"
         );
@@ -1129,7 +1153,7 @@ impl RouteCx<'_, '_> {
                 self.dispatch_drag_event(drag_dispatch);
             }
             if let Some(_active) = &self.gcx.window_state.drag_tracker.active_drag {
-                self.gcx.window_state.needs_box_tree_from_layout = true;
+                self.gcx.window_state.needs_box_tree_commit = true;
                 let hover_path = self
                     .hit_path
                     .as_ref()
@@ -2010,6 +2034,9 @@ impl RouteCx<'_, '_> {
                 .iter()
                 .copied()
                 .collect();
+            if old_path.as_slice() == path {
+                return;
+            }
             let events = self.gcx.window_state.hover_state.update_path(path);
             // `update_path` leaves and re-enters every view past the first place the old
             // and new paths differ. A hover path skips the ancestors whose own box does

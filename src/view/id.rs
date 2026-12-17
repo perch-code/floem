@@ -84,8 +84,27 @@ unsafe impl slotmap::Key for ViewId {
 }
 
 fn request_structural_selector_restyle(children: &[ViewId]) {
+    if children.is_empty() {
+        return;
+    }
+    let parent_class_cx = children[0]
+        .parent()
+        .map(|p| p.state().borrow().class_cx.clone());
     for child in children {
-        child.request_style(StyleReason::full_recalc());
+        let needs_restyle = {
+            let state = child.state();
+            let state = state.borrow();
+            let view_class = child.view().borrow().view_class();
+            state.style.any_has_structural_selectors()
+                || parent_class_cx.as_ref().is_some_and(|ccx| {
+                    ccx.has_structural_selectors()
+                        || ccx.class_has_structural_selectors(&state.classes)
+                        || view_class.is_some_and(|vc| ccx.class_has_structural_selectors(&[vc]))
+                })
+        };
+        if needs_restyle {
+            child.request_style(StyleReason::full_recalc());
+        }
     }
 }
 
@@ -146,7 +165,11 @@ impl ViewId {
     /// Note: For full cleanup including taffy nodes and cleanup listeners,
     /// use `window_state.remove_view()` or send an `UpdateMessage::RemoveViews`.
     pub fn remove(&self) {
-        let element_id = self.get_element_id();
+        self.remove_inner(true);
+        crate::event::clear_hit_test_cache();
+    }
+
+    pub(crate) fn remove_inner(&self, detach_from_parent: bool) {
         // Dispose children scope if this view had reactive children
         if let Some(scope) = self.take_children_scope() {
             scope.dispose();
@@ -157,8 +180,6 @@ impl ViewId {
                 scope.dispose();
             }
         }
-        // Get parent before removing, for stacking cache invalidation
-        let parent = self.parent();
         VIEW_STORAGE.with_borrow_mut(|s| {
             // remove the reverse mapping for taffy nodes
             let taffy_node = s.state(*self).borrow().layout_id;
@@ -169,8 +190,10 @@ impl ViewId {
             s.root.remove(*self);
             // Remove from overlays if registered
             s.overlays.remove(*self);
-            // Remove self from parent's children list
-            if let Some(Some(parent)) = s.parent.get(*self)
+            // Only detach from surviving parent at the root of a removed subtree
+            // (children of a doomed ancestor skip O(C^2) retain scans).
+            if detach_from_parent
+                && let Some(Some(parent)) = s.parent.get(*self)
                 && let Some(children) = s.children.get_mut(*parent)
             {
                 children.retain(|c| c != self);
@@ -185,16 +208,6 @@ impl ViewId {
             // Remove from primary SlotMap last
             s.view_ids.remove(*self);
         });
-        // Invalidate this view and parent cache entries. During removal, using
-        // explicit IDs avoids relying on storage lookups that may already be detached.
-        let parent_element_id = parent.map(|p| p.get_element_id());
-        {
-            let _element_id = element_id;
-            let _parent_element_id = parent_element_id;
-            // Hit testing now uses Understory ordering directly and caches the result in event/path.rs.
-            // Any stacking-affecting change must invalidate both caches together.
-            crate::event::clear_hit_test_cache();
-        };
     }
 
     /// Register this view as an overlay.
@@ -274,7 +287,12 @@ impl ViewId {
 
     /// set the transform on a view that is applied after style transforms
     pub fn set_transform(&self, transform: Affine) {
-        self.state().borrow_mut().transform = transform;
+        {
+            let state = self.state();
+            let mut state = state.borrow_mut();
+            state.transform = transform;
+            state.box_props_dirty = true;
+        }
         self.request_box_tree_update_for_view();
     }
 

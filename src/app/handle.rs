@@ -317,6 +317,7 @@ impl ApplicationHandle {
                 window_handle.size(size);
             }
             WindowEvent::Moved(position) => {
+                window_handle.cached_frame_interval = None;
                 let position: LogicalPosition<f64> =
                     position.to_logical(window_handle.window_state.os_scale);
                 let point = Point::new(position.x, position.y);
@@ -376,6 +377,7 @@ impl ApplicationHandle {
             } => {}
             WindowEvent::TouchpadPressure { .. } => {}
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                window_handle.cached_frame_interval = None;
                 window_handle.os_scale(scale_factor);
             }
             WindowEvent::ThemeChanged(theme) => {
@@ -712,13 +714,15 @@ impl ApplicationHandle {
             }
 
             if handle.window_state.request_paint && handle.can_render_now() {
-                let frame_interval = handle
-                    .window
-                    .current_monitor()
-                    .and_then(|m| m.current_video_mode())
-                    .and_then(|v| v.refresh_rate_millihertz())
-                    .map(|mhz| Duration::from_nanos(1_000_000_000_000 / mhz.get() as u64))
-                    .unwrap_or(Duration::from_millis(8));
+                let frame_interval = *handle.cached_frame_interval.get_or_insert_with(|| {
+                    handle
+                        .window
+                        .current_monitor()
+                        .and_then(|m| m.current_video_mode())
+                        .and_then(|v| v.refresh_rate_millihertz())
+                        .map(|mhz| Duration::from_nanos(1_000_000_000_000 / mhz.get() as u64))
+                        .unwrap_or(Duration::from_millis(8))
+                });
                 handle.render_frame_if_due(frame_interval);
                 // Ask for a redraw only for a paint still owed: one asked for
                 // after this paint would paint the frame a second time, as
@@ -752,10 +756,15 @@ impl ApplicationHandle {
     fn frame_duration_for_window(&self, window_id: &winit::window::WindowId) -> Duration {
         self.window_handles
             .get(window_id)
-            .and_then(|h| h.window.current_monitor())
-            .and_then(|m| m.current_video_mode())
-            .and_then(|v| v.refresh_rate_millihertz())
-            .map(|mhz| Duration::from_nanos(1_000_000_000_000 / mhz.get() as u64))
+            .and_then(|h| {
+                h.cached_frame_interval.or_else(|| {
+                    h.window
+                        .current_monitor()
+                        .and_then(|m| m.current_video_mode())
+                        .and_then(|v| v.refresh_rate_millihertz())
+                        .map(|mhz| Duration::from_nanos(1_000_000_000_000 / mhz.get() as u64))
+                })
+            })
             .unwrap_or(Duration::from_millis(8))
     }
 

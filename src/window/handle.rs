@@ -102,6 +102,7 @@ pub(crate) struct WindowHandle {
     /// queued; painting waits for them, up to `MAX_PAINT_HOLD`. See
     /// `process_update_budgeted`.
     paint_held_since: Option<Instant>,
+    pub(crate) cached_frame_interval: Option<Duration>,
 }
 
 /// The longest a paint waits for deferred update messages a budgeted
@@ -211,6 +212,7 @@ impl WindowHandle {
             is_occluded: false,
             live_resize_until: None,
             paint_held_since: None,
+            cached_frame_interval: None,
         };
         if paint_state_initialized {
             window_handle.init_renderer();
@@ -358,6 +360,7 @@ impl WindowHandle {
             is_occluded: false,
             live_resize_until: None,
             paint_held_since: None,
+            cached_frame_interval: None,
         };
 
         window_handle
@@ -616,8 +619,15 @@ impl WindowHandle {
                 break;
             }
 
-            // Style each view in order, passing the global change for first iteration
-            for (view_id, traversal_reason) in traversal {
+            // Style each view in order, passing the global change for first iteration.
+            // Because traversal is top-down pre-order, a parent styled earlier in this
+            // batch may have marked a descendant dirty in `style_dirty` (e.g. inherited
+            // or class context propagation); fold that in here so the descendant is
+            // styled once instead of triggering another full pass.
+            for (view_id, mut traversal_reason) in traversal {
+                if let Some(extra) = self.window_state.style_dirty.remove(&view_id) {
+                    traversal_reason.merge(extra);
+                }
                 let cx = &mut StyleCx::new(&mut self.window_state, view_id, traversal_reason);
                 cx.style_view();
             }
@@ -671,12 +681,7 @@ impl WindowHandle {
         self.window_state.commit_box_tree();
         self.window_state.needs_box_tree_commit = false;
 
-        // Drop any listener whose view no longer exists; asking a dead id for its
-        // layout or window origin panics inside `ViewStorage`.
-        for ids in self.window_state.listeners.values_mut() {
-            ids.retain(|id| id.is_valid());
-        }
-
+        let mut has_dead_layout = false;
         let has_layout_listener: smallvec::SmallVec<[ViewId; 64]> = self
             .window_state
             .listeners
@@ -684,7 +689,22 @@ impl WindowHandle {
             .into_iter()
             .flatten()
             .copied()
+            .filter(|id| {
+                let valid = id.is_valid();
+                if !valid {
+                    has_dead_layout = true;
+                }
+                valid
+            })
             .collect();
+        if has_dead_layout
+            && let Some(ids) = self
+                .window_state
+                .listeners
+                .get_mut(&LayoutChanged::listener_key())
+        {
+            ids.retain(|id| id.is_valid());
+        }
         for id in has_layout_listener {
             if let Some(layout) = id.get_layout() {
                 let window_origin = id.get_layout_window_origin();
@@ -731,6 +751,7 @@ impl WindowHandle {
             }
         }
 
+        let mut has_dead_visual = false;
         let needs_moved: smallvec::SmallVec<[ViewId; 64]> = self
             .window_state
             .listeners
@@ -738,7 +759,22 @@ impl WindowHandle {
             .into_iter()
             .flatten()
             .copied()
+            .filter(|id| {
+                let valid = id.is_valid();
+                if !valid {
+                    has_dead_visual = true;
+                }
+                valid
+            })
             .collect();
+        if has_dead_visual
+            && let Some(ids) = self
+                .window_state
+                .listeners
+                .get_mut(&VisualChanged::listener_key())
+        {
+            ids.retain(|id| id.is_valid());
+        }
         for id in needs_moved {
             let transform = id.get_visual_transform();
             let visual_aabb = id.get_visual_rect();

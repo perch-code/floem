@@ -432,6 +432,8 @@ pub struct ViewState {
     pub(crate) last_extracted_computed_id: u64,
     /// Whether any extracted property currently has an active transition.
     pub(crate) has_active_transitions: bool,
+    /// Last `(loc.x, loc.y, size.w, size.h, scroll.x, scroll.y)` synced into `box_tree`.
+    pub(crate) last_box_sync: Option<(u32, u32, u32, u32, u64, u64)>,
     /// True when `view_transform_props`, `transform`, or `font_size_cx` changed since last box-tree sync.
     pub(crate) box_props_dirty: bool,
 }
@@ -496,6 +498,7 @@ impl ViewState {
             scope: None,
             last_extracted_computed_id: 0,
             has_active_transitions: false,
+            last_box_sync: None,
             box_props_dirty: true,
         }
     }
