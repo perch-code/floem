@@ -311,6 +311,10 @@ impl View for Svg {
         self.id
     }
 
+    fn has_post_paint(&self) -> bool {
+        false
+    }
+
     fn view_style(&self) -> Option<crate::style::Style> {
         if !self.aspect_ratio.is_nan() {
             Some(Style::new().aspect_ratio(self.aspect_ratio))

@@ -98,6 +98,10 @@ impl View for Container {
         self.id
     }
 
+    fn has_post_paint(&self) -> bool {
+        false
+    }
+
     fn debug_name(&self) -> std::borrow::Cow<'static, str> {
         "Container".into()
     }

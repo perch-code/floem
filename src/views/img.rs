@@ -331,6 +331,10 @@ impl View for Img {
         self.id
     }
 
+    fn has_post_paint(&self) -> bool {
+        false
+    }
+
     fn debug_name(&self) -> std::borrow::Cow<'static, str> {
         "Img".into()
     }

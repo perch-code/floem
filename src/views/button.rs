@@ -46,6 +46,10 @@ impl View for Button {
     fn id(&self) -> ViewId {
         self.id
     }
+
+    fn has_post_paint(&self) -> bool {
+        false
+    }
 }
 
 impl Button {

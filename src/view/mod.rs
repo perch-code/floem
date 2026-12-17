@@ -1089,6 +1089,16 @@ pub trait View {
     fn post_paint(&mut self, cx: &mut PaintCx) {
         let _ = cx;
     }
+
+    /// Returns `true` if this view overrides [`Self::post_paint`].
+    ///
+    /// Defaults to `true` so custom views implementing `post_paint` continue to
+    /// work without overriding this method. Views with a no-op `post_paint` may
+    /// return `false` to skip the post-paint pass when there is no clip, opacity
+    /// layer, or outline to finalize.
+    fn has_post_paint(&self) -> bool {
+        true
+    }
 }
 
 impl View for Box<dyn View> {
@@ -1130,6 +1140,10 @@ impl View for Box<dyn View> {
 
     fn post_paint(&mut self, cx: &mut PaintCx) {
         (**self).post_paint(cx)
+    }
+
+    fn has_post_paint(&self) -> bool {
+        (**self).has_post_paint()
     }
 }
 
@@ -1302,23 +1316,25 @@ pub(crate) fn paint_border(
         let right = border.right.unwrap_or(Stroke::new(0.));
         let bottom = border.bottom.unwrap_or(Stroke::new(0.));
 
+        if left.width == 0.0 && top.width == 0.0 && right.width == 0.0 && bottom.width == 0.0 {
+            return;
+        }
+
+        let border_color = style.border_color();
+
         if left.width == top.width
             && top.width == right.width
             && right.width == bottom.width
-            && bottom.width == left.width
             && left.width > 0.0
-            && style.border_color().left.is_some()
-            && style.border_color().top.is_some()
-            && style.border_color().right.is_some()
-            && style.border_color().bottom.is_some()
-            && style.border_color().left == style.border_color().top
-            && style.border_color().top == style.border_color().right
-            && style.border_color().right == style.border_color().bottom
+            && border_color.left.is_some()
+            && border_color.left == border_color.top
+            && border_color.top == border_color.right
+            && border_color.right == border_color.bottom
         {
             let half = left.width / 2.0;
             let rect = rect.inflate(-half, -half);
             let radii = border_to_radii_view(style, rect.size(), &cx.font_size_cx);
-            if let Some(color) = style.border_color().left {
+            if let Some(color) = border_color.left {
                 if radii_max(radii) > 0.0 {
                     let radii = radii_map(radii, |r| (r - half).max(0.0));
                     cx.stroke(&rect.to_rounded_rect(radii), &color, &left);
@@ -1328,7 +1344,7 @@ pub(crate) fn paint_border(
             }
         } else {
             if left.width > 0.0
-                && let Some(color) = style.border_color().left
+                && let Some(color) = border_color.left
             {
                 let half = left.width / 2.0;
                 cx.stroke(
@@ -1338,7 +1354,7 @@ pub(crate) fn paint_border(
                 );
             }
             if right.width > 0.0
-                && let Some(color) = style.border_color().right
+                && let Some(color) = border_color.right
             {
                 let half = right.width / 2.0;
                 cx.stroke(
@@ -1351,7 +1367,7 @@ pub(crate) fn paint_border(
                 );
             }
             if top.width > 0.0
-                && let Some(color) = style.border_color().top
+                && let Some(color) = border_color.top
             {
                 let half = top.width / 2.0;
                 cx.stroke(
@@ -1361,7 +1377,7 @@ pub(crate) fn paint_border(
                 );
             }
             if bottom.width > 0.0
-                && let Some(color) = style.border_color().bottom
+                && let Some(color) = border_color.bottom
             {
                 let half = bottom.width / 2.0;
                 cx.stroke(

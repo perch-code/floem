@@ -1024,6 +1024,10 @@ impl View for EditorView {
         self.id
     }
 
+    fn has_post_paint(&self) -> bool {
+        false
+    }
+
     fn style_pass(&mut self, cx: &mut crate::context::StyleCx<'_>) {
         self.editor.with_untracked(|ed| {
             ed.es.update(|s| {

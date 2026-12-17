@@ -482,6 +482,10 @@ impl<T> View for VirtualStack<T> {
         self.id
     }
 
+    fn has_post_paint(&self) -> bool {
+        false
+    }
+
     fn debug_name(&self) -> std::borrow::Cow<'static, str> {
         "VirtualStack".into()
     }

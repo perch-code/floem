@@ -406,6 +406,10 @@ impl View for Label {
         self.id
     }
 
+    fn has_post_paint(&self) -> bool {
+        false
+    }
+
     fn view_style(&self) -> Option<Style> {
         None
     }

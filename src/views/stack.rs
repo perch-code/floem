@@ -133,6 +133,10 @@ impl View for Stack {
         self.id
     }
 
+    fn has_post_paint(&self) -> bool {
+        false
+    }
+
     fn view_style(&self) -> Option<crate::style::Style> {
         self.direction
             .map(|direction| Style::new().flex_direction(direction))

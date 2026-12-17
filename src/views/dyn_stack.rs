@@ -127,6 +127,10 @@ impl<T> View for DynStack<T> {
         self.id
     }
 
+    fn has_post_paint(&self) -> bool {
+        false
+    }
+
     fn debug_name(&self) -> std::borrow::Cow<'static, str> {
         "DynStack".into()
     }
