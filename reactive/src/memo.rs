@@ -1,10 +1,11 @@
 use std::{
     any::Any,
     cell::{Cell, RefCell},
-    collections::HashSet,
     marker::PhantomData,
     rc::Rc,
 };
+
+use rustc_hash::FxHashSet;
 
 use crate::{
     SignalGet, SignalWith,
@@ -178,7 +179,7 @@ struct MemoState<T: PartialEq + 'static> {
     getter: RefCell<Option<ReadSignal<T>>>,
     setter: RefCell<Option<WriteSignal<T>>>,
     dirty: Cell<bool>,
-    observers: RefCell<HashSet<Id>>,
+    observers: RefCell<FxHashSet<Id>>,
     _phantom: PhantomData<T>,
 }
 
@@ -190,7 +191,7 @@ impl<T: PartialEq + 'static> MemoState<T> {
             getter: RefCell::new(None),
             setter: RefCell::new(None),
             dirty: Cell::new(true),
-            observers: RefCell::new(HashSet::new()),
+            observers: RefCell::new(FxHashSet::default()),
             _phantom: PhantomData,
         }
     }
@@ -291,8 +292,12 @@ where
         self.observers.borrow_mut().insert(id);
     }
 
-    fn clear_observers(&self) -> HashSet<Id> {
+    fn clear_observers(&self) -> FxHashSet<Id> {
         std::mem::take(&mut *self.observers.borrow_mut())
+    }
+
+    fn has_observers(&self) -> bool {
+        !self.observers.borrow().is_empty()
     }
 
     fn priority(&self) -> EffectPriority {

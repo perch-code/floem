@@ -2,7 +2,6 @@ use std::{
     any::{Any, TypeId},
     cell::{Cell, RefCell},
     cmp::Reverse,
-    collections::{HashMap, HashSet},
     rc::Rc,
     sync::{
         OnceLock,
@@ -11,6 +10,7 @@ use std::{
     thread::{self, ThreadId},
 };
 
+use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
 use crate::{
@@ -21,10 +21,12 @@ use crate::{
 };
 
 /// Type alias for context storage within a scope.
-pub(crate) type ScopeContexts = HashMap<TypeId, Box<dyn Any>>;
+pub(crate) type ScopeContexts = FxHashMap<TypeId, Box<dyn Any>>;
 
 thread_local! {
-pub static RUNTIME: Runtime = Runtime::new();
+    pub static RUNTIME: Runtime = Runtime::new();
+    /// Cached per-thread UI thread check: 0 = uncached, 1 = is UI thread, 2 = not UI thread.
+    static CACHED_IS_UI_THREAD: Cell<u8> = const { Cell::new(0) };
 }
 
 static UI_THREAD_ID: OnceLock<ThreadId> = OnceLock::new();
@@ -37,14 +39,14 @@ static ENFORCE_UI_THREAD: AtomicBool = AtomicBool::new(false);
 pub struct Runtime {
     pub(crate) current_effect: RefCell<Option<Rc<dyn EffectTrait>>>,
     pub(crate) current_scope: RefCell<Id>,
-    pub(crate) children: RefCell<HashMap<Id, HashSet<Id>>>,
-    pub(crate) parents: RefCell<HashMap<Id, Id>>,
-    pub(crate) signals: RefCell<HashMap<Id, SignalState>>,
-    pub(crate) effects: RefCell<HashMap<Id, Rc<dyn EffectTrait>>>,
-    pub(crate) scope_contexts: RefCell<HashMap<Id, ScopeContexts>>,
+    pub(crate) children: RefCell<FxHashMap<Id, FxHashSet<Id>>>,
+    pub(crate) parents: RefCell<FxHashMap<Id, Id>>,
+    pub(crate) signals: RefCell<FxHashMap<Id, SignalState>>,
+    pub(crate) effects: RefCell<FxHashMap<Id, Rc<dyn EffectTrait>>>,
+    pub(crate) scope_contexts: RefCell<FxHashMap<Id, ScopeContexts>>,
     pub(crate) batching: Cell<bool>,
     pub(crate) pending_effects: RefCell<SmallVec<[Id; 10]>>,
-    pub(crate) pending_effects_set: RefCell<HashSet<Id>>,
+    pub(crate) pending_effects_set: RefCell<FxHashSet<Id>>,
 }
 
 impl Default for Runtime {
@@ -58,14 +60,14 @@ impl Runtime {
         Self {
             current_effect: RefCell::new(None),
             current_scope: RefCell::new(Id::next()),
-            children: RefCell::new(HashMap::new()),
-            parents: RefCell::new(HashMap::new()),
+            children: RefCell::new(FxHashMap::default()),
+            parents: RefCell::new(FxHashMap::default()),
             signals: Default::default(),
             effects: Default::default(),
             scope_contexts: Default::default(),
             batching: Cell::new(false),
             pending_effects: RefCell::new(SmallVec::new()),
-            pending_effects_set: RefCell::new(HashSet::new()),
+            pending_effects_set: RefCell::new(FxHashSet::default()),
         }
     }
 
@@ -88,19 +90,27 @@ impl Runtime {
             let caller = std::panic::Location::caller();
             let _ = UI_THREAD_SET_LOCATION.set(caller);
         }
-        ENFORCE_UI_THREAD.store(true, Ordering::Relaxed);
+        CACHED_IS_UI_THREAD.with(|c| c.set(1));
+        ENFORCE_UI_THREAD.store(true, Ordering::Release);
     }
 
+    #[inline]
     #[cfg_attr(debug_assertions, track_caller)]
     pub fn assert_ui_thread() {
-        if !ENFORCE_UI_THREAD.load(Ordering::Relaxed) {
+        if !ENFORCE_UI_THREAD.load(Ordering::Acquire) {
+            return;
+        }
+        if CACHED_IS_UI_THREAD.with(|c| c.get()) == 1 {
             return;
         }
 
         let current = thread::current().id();
         match UI_THREAD_ID.get() {
             Some(ui_id) => {
-                if *ui_id != current {
+                if *ui_id == current {
+                    CACHED_IS_UI_THREAD.with(|c| c.set(1));
+                } else {
+                    CACHED_IS_UI_THREAD.with(|c| c.set(2));
                     #[cfg(debug_assertions)]
                     {
                         let caller = std::panic::Location::caller();
@@ -130,18 +140,29 @@ impl Runtime {
             None => {
                 // Once enforcement is on, first access defines the UI thread.
                 let _ = UI_THREAD_ID.set(current);
+                if UI_THREAD_ID.get() == Some(&current) {
+                    CACHED_IS_UI_THREAD.with(|c| c.set(1));
+                }
             }
         }
     }
 
+    #[inline]
     pub fn is_ui_thread() -> bool {
-        if !ENFORCE_UI_THREAD.load(Ordering::Relaxed) {
-            true
-        } else {
-            UI_THREAD_ID
-                .get()
-                .map(|id| *id == thread::current().id())
-                .unwrap_or(false)
+        if !ENFORCE_UI_THREAD.load(Ordering::Acquire) {
+            return true;
+        }
+        match CACHED_IS_UI_THREAD.with(|c| c.get()) {
+            1 => true,
+            2 => false,
+            _ => match UI_THREAD_ID.get() {
+                Some(id) => {
+                    let is_ui = *id == thread::current().id();
+                    CACHED_IS_UI_THREAD.with(|c| c.set(if is_ui { 1 } else { 2 }));
+                    is_ui
+                }
+                None => false,
+            },
         }
     }
 
@@ -172,13 +193,15 @@ impl Runtime {
             if pending_effects.is_empty() {
                 break;
             }
-            pending_effects.sort_by_key(|id| {
-                let priority = self
-                    .get_effect(*id)
-                    .map(|effect| effect.priority())
-                    .unwrap_or(EffectPriority::Normal);
-                (Reverse(priority), *id)
-            });
+            if pending_effects.len() > 1 {
+                pending_effects.sort_by_key(|id| {
+                    let priority = self
+                        .get_effect(*id)
+                        .map(|effect| effect.priority())
+                        .unwrap_or(EffectPriority::Normal);
+                    (Reverse(priority), *id)
+                });
+            }
             for effect_id in pending_effects {
                 self.pending_effects_set.borrow_mut().remove(&effect_id);
                 if let Some(effect) = self.get_effect(effect_id) {

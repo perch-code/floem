@@ -1,4 +1,12 @@
-use std::{any::Any, cell::RefCell, collections::HashSet, marker::PhantomData, mem, rc::Rc};
+use std::{
+    any::Any,
+    cell::{Cell, RefCell},
+    marker::PhantomData,
+    mem,
+    rc::Rc,
+};
+
+use rustc_hash::FxHashSet;
 
 use crate::{
     id::Id,
@@ -17,7 +25,10 @@ pub trait EffectTrait: Any {
     fn id(&self) -> Id;
     fn run(&self) -> bool;
     fn add_observer(&self, id: Id);
-    fn clear_observers(&self) -> HashSet<Id>;
+    fn clear_observers(&self) -> FxHashSet<Id>;
+    fn has_observers(&self) -> bool {
+        true
+    }
     fn priority(&self) -> EffectPriority {
         EffectPriority::Normal
     }
@@ -33,7 +44,7 @@ where
     id: Id,
     f: F,
     value: RefCell<Option<T>>,
-    observers: RefCell<HashSet<Id>>,
+    observers: RefCell<FxHashSet<Id>>,
     ts: PhantomData<()>,
 }
 
@@ -84,7 +95,7 @@ where
             id,
             f,
             value: RefCell::new(None),
-            observers: RefCell::new(HashSet::default()),
+            observers: RefCell::new(FxHashSet::default()),
             ts: PhantomData,
         });
         id.set_scope();
@@ -100,12 +111,16 @@ pub struct UpdaterEffect<T, I, C, U> {
     compute: C,
     on_change: U,
     value: RefCell<Option<T>>,
-    observers: RefCell<HashSet<Id>>,
+    observers: RefCell<FxHashSet<Id>>,
+    registered: Cell<bool>,
     _phantom: PhantomData<I>,
 }
 
 impl<T, I, C, U> Drop for UpdaterEffect<T, I, C, U> {
     fn drop(&mut self) {
+        if !self.registered.get() {
+            return;
+        }
         if RUNTIME
             .try_with(|runtime| runtime.remove_effect(self.id))
             .is_ok()
@@ -150,12 +165,10 @@ impl UpdaterEffect<(), (), (), ()> {
             compute,
             on_change,
             value: RefCell::new(None),
-            observers: RefCell::new(HashSet::default()),
+            observers: RefCell::new(FxHashSet::default()),
+            registered: Cell::new(false),
             _phantom: PhantomData,
         });
-        id.set_scope();
-        let effect_dyn: Rc<dyn EffectTrait> = effect.clone();
-        RUNTIME.with(|runtime| runtime.register_effect(&effect_dyn));
 
         run_initial_updater_effect(effect)
     }
@@ -291,15 +304,38 @@ where
     let effect_id = effect.id();
 
     RUNTIME.with(|runtime| {
+        let parent_scope = *runtime.current_scope.borrow();
+        // Temporarily link parent so Scope::get_context() inside `compute` walks ancestors.
+        runtime.parents.borrow_mut().insert(effect_id, parent_scope);
         *runtime.current_effect.borrow_mut() = Some(effect.clone());
 
         let effect_scope = Scope(effect_id, PhantomData);
         let (result, new_value) = effect_scope.enter(|| (effect.compute)(None));
 
-        // set new value
-        *effect.value.borrow_mut() = Some(new_value);
-
         *runtime.current_effect.borrow_mut() = None;
+
+        // If `compute` neither subscribed to any signals, nor escaped a reference to
+        // this effect (e.g., via deferred/context style values), nor created child
+        // scopes/contexts, it can never re-run and owns nothing to dispose.
+        let is_static = effect.observers.borrow().is_empty()
+            && Rc::strong_count(&effect) == 1
+            && !runtime.children.borrow().contains_key(&effect_id)
+            && !runtime.signals.borrow().contains_key(&effect_id)
+            && !runtime.scope_contexts.borrow().contains_key(&effect_id);
+        if is_static {
+            runtime.parents.borrow_mut().remove(&effect_id);
+        } else {
+            *effect.value.borrow_mut() = Some(new_value);
+            runtime
+                .children
+                .borrow_mut()
+                .entry(parent_scope)
+                .or_default()
+                .insert(effect_id);
+            let effect_dyn: Rc<dyn EffectTrait> = effect.clone();
+            runtime.register_effect(&effect_dyn);
+            effect.registered.set(true);
+        }
 
         result
     })
@@ -309,6 +345,9 @@ where
 /// from all the Signals that this effect subscribes to, and clears all the signals
 /// that's stored in this effect, so that the next effect run can re-track signals.
 pub(crate) fn observer_clean_up(effect: &Rc<dyn EffectTrait>) {
+    if !effect.has_observers() {
+        return;
+    }
     let effect_id = effect.id();
     let observers = effect.clear_observers();
     for observer in observers {
@@ -342,8 +381,12 @@ where
         self.observers.borrow_mut().insert(id);
     }
 
-    fn clear_observers(&self) -> HashSet<Id> {
+    fn clear_observers(&self) -> FxHashSet<Id> {
         mem::take(&mut *self.observers.borrow_mut())
+    }
+
+    fn has_observers(&self) -> bool {
+        !self.observers.borrow().is_empty()
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -377,8 +420,12 @@ where
         self.observers.borrow_mut().insert(id);
     }
 
-    fn clear_observers(&self) -> HashSet<Id> {
+    fn clear_observers(&self) -> FxHashSet<Id> {
         mem::take(&mut *self.observers.borrow_mut())
+    }
+
+    fn has_observers(&self) -> bool {
+        !self.observers.borrow().is_empty()
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -426,7 +473,7 @@ impl SignalTracker {
 
         let tracking_effect: Rc<dyn EffectTrait> = Rc::new(TrackingEffect {
             id: self.id,
-            observers: RefCell::new(HashSet::default()),
+            observers: RefCell::new(FxHashSet::default()),
             on_change: self.on_change.clone(),
         });
 
@@ -451,7 +498,7 @@ impl SignalTracker {
 
 struct TrackingEffect {
     id: Id,
-    observers: RefCell<HashSet<Id>>,
+    observers: RefCell<FxHashSet<Id>>,
     on_change: Rc<dyn Fn()>,
 }
 
@@ -469,11 +516,83 @@ impl EffectTrait for TrackingEffect {
         self.observers.borrow_mut().insert(id);
     }
 
-    fn clear_observers(&self) -> HashSet<Id> {
+    fn clear_observers(&self) -> FxHashSet<Id> {
         mem::take(&mut *self.observers.borrow_mut())
+    }
+
+    fn has_observers(&self) -> bool {
+        !self.observers.borrow().is_empty()
     }
 
     fn as_any(&self) -> &dyn Any {
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{RwSignal, SignalGet, SignalUpdate};
+    use std::cell::Cell;
+
+    #[test]
+    fn static_updater_effect_does_not_retain_runtime_entries() {
+        let scope = Scope::new();
+        let before = RUNTIME.with(|rt| rt.effects.borrow().len());
+        let val = scope.enter(|| UpdaterEffect::new(|| 42, |_| {}));
+        assert_eq!(val, 42);
+        let after = RUNTIME.with(|rt| rt.effects.borrow().len());
+        assert_eq!(
+            before, after,
+            "static updater should not register an effect"
+        );
+        assert!(
+            RUNTIME.with(|rt| rt.children.borrow().get(&scope.0).is_none()),
+            "static updater should not retain a child scope entry"
+        );
+        scope.dispose();
+    }
+
+    #[test]
+    fn static_updater_effect_still_reads_ancestor_context() {
+        let scope = Scope::new();
+        scope.provide_context(99u32);
+        let read =
+            scope.enter(|| UpdaterEffect::new(|| Scope::current().get_context::<u32>(), |_| {}));
+        assert_eq!(read, Some(99));
+        scope.dispose();
+    }
+
+    #[test]
+    fn reactive_updater_effect_tracks_signals_and_disposes_cleanly() {
+        let scope = Scope::new();
+        let sig = scope.create_rw_signal(1i32);
+        let observed = Rc::new(Cell::new(0i32));
+        let observed_clone = observed.clone();
+
+        let initial = scope.enter(move || {
+            UpdaterEffect::new(move || sig.get() * 10, move |v| observed_clone.set(v))
+        });
+        assert_eq!(initial, 10);
+        sig.set(3);
+        assert_eq!(observed.get(), 30);
+
+        scope.dispose();
+        // After scope disposal, effect should be unregistered.
+        let remaining = RUNTIME.with(|rt| rt.children.borrow().get(&scope.0).is_none());
+        assert!(remaining);
+    }
+
+    #[test]
+    fn updater_effect_creating_child_signal_is_retained_until_scope_disposed() {
+        let scope = Scope::new();
+        let child_sig = scope.enter(|| UpdaterEffect::new(|| RwSignal::new(7i32), |_| {}));
+        assert_eq!(child_sig.get(), 7);
+        assert!(
+            RUNTIME.with(|rt| rt.children.borrow().get(&scope.0).is_some()),
+            "effect that creates child signals must stay attached to parent scope for disposal"
+        );
+        scope.dispose();
+        assert_eq!(child_sig.try_get(), None);
     }
 }

@@ -1,12 +1,13 @@
 use std::{
     any::Any,
     cell::{Ref, RefCell, RefMut},
-    collections::HashSet,
     fmt,
     marker::PhantomData,
     rc::Rc,
     sync::Arc,
 };
+
+use rustc_hash::FxHashSet;
 
 #[cfg(debug_assertions)]
 use std::cell::Cell;
@@ -433,7 +434,7 @@ where
 pub(crate) struct SignalState {
     pub(crate) id: Id,
     pub(crate) value: SignalValue,
-    pub(crate) subscribers: Arc<Mutex<HashSet<Id>>>,
+    pub(crate) subscribers: Arc<Mutex<FxHashSet<Id>>>,
 }
 
 #[derive(Clone)]
@@ -460,7 +461,7 @@ impl SignalState {
         let value = TrackedRefCell::new(value);
         let signal = SignalState {
             id,
-            subscribers: Arc::new(Mutex::new(HashSet::new())),
+            subscribers: Arc::new(Mutex::new(FxHashSet::default())),
             value: SignalValue::Local(Rc::new(value)),
         };
         id.add_signal(signal);
@@ -473,7 +474,7 @@ impl SignalState {
     {
         let id = Id::next();
         let value = Arc::new(Mutex::new(value));
-        let subscribers = Arc::new(Mutex::new(HashSet::new()));
+        let subscribers = Arc::new(Mutex::new(FxHashSet::default()));
         // Sync signals live in the global sync runtime; we don't store them in the TLS runtime.
         SYNC_RUNTIME.insert_signal(
             id,
@@ -617,12 +618,15 @@ impl SignalState {
         result
     }
 
-    pub(crate) fn subscriber_ids(&self) -> HashSet<Id> {
+    pub(crate) fn subscriber_ids(&self) -> smallvec::SmallVec<[Id; 4]> {
         self.subscribers.lock().iter().copied().collect()
     }
 
     pub(crate) fn run_effects(&self) {
-        let ids: smallvec::SmallVec<[_; 3]> = self.subscriber_ids().into_iter().collect();
+        let ids = self.subscriber_ids();
+        if ids.is_empty() {
+            return;
+        }
         let on_ui_thread = Runtime::is_ui_thread();
 
         if !on_ui_thread {
