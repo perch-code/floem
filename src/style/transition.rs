@@ -31,39 +31,122 @@ pub(crate) struct ActiveTransition<T: StylePropValue> {
 }
 
 #[derive(Clone, Debug)]
+struct TransitionData<T: StylePropValue> {
+    transition: Option<Transition>,
+    active: Option<ActiveTransition<T>>,
+}
+
+#[derive(Clone, Debug)]
 pub struct TransitionState<T: StylePropValue> {
-    pub(crate) transition: Option<Transition>,
-    pub(crate) active: Option<ActiveTransition<T>>,
+    data: Option<Box<TransitionData<T>>>,
     pub(crate) initial: bool,
+    pub(crate) is_default: bool,
 }
 
 impl<T: StylePropValue> TransitionState<T> {
-    pub(crate) fn read(&mut self, transition: Option<Transition>) {
-        self.transition = transition;
+    #[inline]
+    pub(crate) fn is_idle(&self) -> bool {
+        self.data.is_none()
     }
 
+    #[inline]
+    pub(crate) fn is_active(&self) -> bool {
+        self.data.as_ref().is_some_and(|d| d.active.is_some())
+    }
+
+    #[inline]
+    pub(crate) fn clear_active(&mut self) {
+        if let Some(data) = &mut self.data {
+            data.active = None;
+            if data.transition.is_none() {
+                self.data = None;
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_default(&self) -> bool {
+        self.is_default && self.data.as_ref().is_none_or(|d| d.active.is_none())
+    }
+
+    #[inline]
+    pub(crate) fn mark_initial(&mut self) {
+        self.initial = true;
+    }
+
+    #[inline]
+    pub(crate) fn set_is_default(&mut self, is_default: bool) {
+        self.is_default = is_default;
+    }
+
+    #[inline]
+    pub(crate) fn read(&mut self, transition: Option<Transition>) {
+        match (&mut self.data, transition) {
+            (None, None) => {}
+            (Some(data), None) => {
+                data.transition = None;
+                if data.active.is_none() {
+                    self.data = None;
+                }
+            }
+            (Some(data), Some(tr)) => {
+                data.transition = Some(tr);
+            }
+            (None, Some(tr)) => {
+                self.data = Some(Box::new(TransitionData {
+                    transition: Some(tr),
+                    active: None,
+                }));
+            }
+        }
+    }
+
+    #[inline]
     pub(crate) fn transition(&mut self, before: &T, after: &T) {
         if !self.initial {
             return;
         }
-        if self.transition.is_some() {
-            self.active = Some(ActiveTransition {
-                start: Instant::now(),
-                before: before.clone(),
-                current: before.clone(),
-                after: after.clone(),
-            });
+        if let Some(data) = &mut self.data
+            && data.transition.is_some()
+        {
+            Self::start_transition(data, before, after);
         }
     }
 
+    #[cold]
+    fn start_transition(data: &mut TransitionData<T>, before: &T, after: &T) {
+        data.active = Some(ActiveTransition {
+            start: Instant::now(),
+            before: before.clone(),
+            current: before.clone(),
+            after: after.clone(),
+        });
+    }
+
     /// Returns true if changed
+    #[inline]
     pub(crate) fn step(&mut self, now: &Instant, request_transition: &mut bool) -> bool {
         if !self.initial {
             // We have observed the initial value. Any further changes may trigger animations.
             self.initial = true;
         }
-        if let Some(active) = &mut self.active {
-            if let Some(transition) = &self.transition {
+        if let Some(data) = &mut self.data
+            && data.active.is_some()
+        {
+            Self::step_active(data, now, request_transition)
+        } else {
+            false
+        }
+    }
+
+    #[cold]
+    fn step_active(
+        data: &mut TransitionData<T>,
+        now: &Instant,
+        request_transition: &mut bool,
+    ) -> bool {
+        if let Some(active) = &mut data.active {
+            if let Some(transition) = &data.transition {
                 let time = now.saturating_duration_since(active.start);
                 let time_percent = time.as_secs_f64() / transition.duration.as_secs_f64();
                 if (time < transition.duration || !transition.easing.finished(time_percent))
@@ -79,16 +162,18 @@ impl<T: StylePropValue> TransitionState<T> {
                 }
             }
             // time has past duration, or the value is not interpolatable
-            self.active = None;
-
+            data.active = None;
             true
         } else {
             false
         }
     }
 
+    #[inline]
     pub(crate) fn get(&self, value: &T) -> T {
-        if let Some(active) = &self.active {
+        if let Some(data) = &self.data
+            && let Some(active) = &data.active
+        {
             active.current.clone()
         } else {
             value.clone()
@@ -99,9 +184,9 @@ impl<T: StylePropValue> TransitionState<T> {
 impl<T: StylePropValue> Default for TransitionState<T> {
     fn default() -> Self {
         Self {
-            transition: None,
-            active: None,
+            data: None,
             initial: false,
+            is_default: true,
         }
     }
 }
@@ -358,10 +443,10 @@ impl<T: StylePropValue> DirectTransition<T> {
     pub fn set_transition(&mut self, transition: Option<Transition>) {
         // If we're currently transitioning, preserve the current interpolated state
         // as the new baseline instead of reverting to the original target
-        if self.transition_state.active.is_some() {
+        if self.transition_state.is_active() {
             let current_interpolated = self.get();
             self.current_value = current_interpolated;
-            self.transition_state.active = None;
+            self.transition_state.clear_active();
         }
 
         self.transition_state.read(transition);
@@ -372,7 +457,7 @@ impl<T: StylePropValue> DirectTransition<T> {
     /// Returns `true` if a transition was started, `false` if no transition
     /// is configured or the target equals the current value
     pub fn transition_to(&mut self, target: T) -> bool {
-        let before = if self.transition_state.active.is_some() {
+        let before = if self.transition_state.is_active() {
             // If already transitioning, start from current interpolated position
             self.get()
         } else {
@@ -388,7 +473,7 @@ impl<T: StylePropValue> DirectTransition<T> {
 
         self.transition_state
             .transition(&before, &self.current_value);
-        self.transition_state.active.is_some()
+        self.transition_state.is_active()
     }
 
     /// Step the transition forward in time
@@ -413,7 +498,7 @@ impl<T: StylePropValue> DirectTransition<T> {
 
     /// Check if a transition is currently active
     pub fn is_active(&self) -> bool {
-        self.transition_state.active.is_some()
+        self.transition_state.is_active()
     }
 
     /// Get the target value (final destination of current/last transition)
@@ -426,21 +511,19 @@ impl<T: StylePropValue> DirectTransition<T> {
     /// This cancels any active transition and jumps directly to the new value
     pub fn set_immediate(&mut self, value: T) {
         self.current_value = value;
-        self.transition_state.active = None;
+        self.transition_state.clear_active();
     }
 
     /// Get the progress of the current transition as a value from 0.0 to 1.0
     ///
     /// Returns `None` if no transition is active or configured
     pub fn progress(&self, now: &Instant) -> Option<f64> {
-        if let Some(active) = &self.transition_state.active {
-            if let Some(transition) = &self.transition_state.transition {
-                let elapsed = now.saturating_duration_since(active.start);
-                let progress = elapsed.as_secs_f64() / transition.duration.as_secs_f64();
-                Some(progress.min(1.0))
-            } else {
-                None
-            }
+        if let Some(data) = &self.transition_state.data
+            && let (Some(active), Some(transition)) = (&data.active, &data.transition)
+        {
+            let elapsed = now.saturating_duration_since(active.start);
+            let progress = elapsed.as_secs_f64() / transition.duration.as_secs_f64();
+            Some(progress.min(1.0))
         } else {
             None
         }

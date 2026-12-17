@@ -310,6 +310,21 @@ impl StyleStack {
         self.cached_content_hash
     }
 
+    /// Whether any style layer in the stack defines structural selectors (`:first-child`, etc.).
+    pub fn any_has_structural_selectors(&self) -> bool {
+        self.stack
+            .stack
+            .iter()
+            .any(|s| s.has_structural_selectors())
+    }
+
+    /// Whether the top-of-stack style has responsive selectors. Must call `ensure_clean()` first.
+    pub fn has_responsive_selectors(&self) -> bool {
+        self.cache
+            .last()
+            .is_some_and(|s| s.selectors().has_responsive())
+    }
+
     /// Whether the top-of-stack style is cacheable (no structural selectors, no context values).
     pub fn is_cacheable(&self) -> bool {
         self.cache.last().is_some_and(|s| {
@@ -413,6 +428,12 @@ pub struct ViewState {
     /// When set, children can access context provided in this scope.
     /// The scope hierarchy is kept in sync with the view hierarchy for proper cleanup.
     pub(crate) scope: Option<Scope>,
+    /// `merge_id` of the `computed_style` last extracted into `layout_props`/`view_style_props`/`view_transform_props`.
+    pub(crate) last_extracted_computed_id: u64,
+    /// Whether any extracted property currently has an active transition.
+    pub(crate) has_active_transitions: bool,
+    /// True when `view_transform_props`, `transform`, or `font_size_cx` changed since last box-tree sync.
+    pub(crate) box_props_dirty: bool,
 }
 
 impl ViewState {
@@ -473,6 +494,9 @@ impl ViewState {
             children_scope: None,
             keyed_children: None,
             scope: None,
+            last_extracted_computed_id: 0,
+            has_active_transitions: false,
+            box_props_dirty: true,
         }
     }
 
@@ -491,6 +515,11 @@ impl ViewState {
     pub(crate) fn style_is_cacheable(&mut self) -> bool {
         self.style.ensure_clean();
         self.style.is_cacheable()
+    }
+
+    /// Check if the current style has responsive selectors. Call after `style_is_cacheable`/`style_content_hash`.
+    pub(crate) fn style_has_responsive_selectors(&self) -> bool {
+        self.style.has_responsive_selectors()
     }
 
     pub fn cursor(&self) -> Option<CursorStyle> {
@@ -521,8 +550,8 @@ impl ViewState {
         let base_selectors = base_style.selectors() | class_context.selectors();
 
         // Build the full class list: view's classes + view type class
-        let mut all_classes =
-            Vec::with_capacity(self.classes.len() + usize::from(view_class.is_some()));
+        let mut all_classes: SmallVec<[crate::style::StyleClassRef; 4]> =
+            SmallVec::with_capacity(self.classes.len() + usize::from(view_class.is_some()));
         all_classes.extend(self.classes.iter().copied());
         if let Some(vc) = view_class {
             all_classes.push(vc);
@@ -539,18 +568,21 @@ impl ViewState {
             class_context,
         );
 
-        interact_state.is_hidden |= combined.builtin().display() == taffy::Display::None;
-        interact_state.is_selected |= combined.builtin().set_selected();
-        interact_state.is_disabled |= combined.builtin().set_disabled();
+        let is_hidden = combined.builtin().display() == taffy::Display::None;
+        let is_selected = combined.builtin().set_selected();
+        let is_disabled = combined.builtin().set_disabled();
+        interact_state.is_hidden |= is_hidden;
+        interact_state.is_selected |= is_selected;
+        interact_state.is_disabled |= is_disabled;
         self.post_compute_combined_interaction = InheritedInteractionCx {
-            hidden: combined.builtin().display() == taffy::Display::None,
-            selected: combined.builtin().set_selected(),
-            disabled: combined.builtin().set_disabled(),
+            hidden: is_hidden,
+            selected: is_selected,
+            disabled: is_disabled,
         };
 
         self.has_style_selectors = Some(selectors | base_selectors);
         self.combined_pre_animation_style = combined.clone();
-        self.combined_style = combined.clone();
+        self.combined_style = combined;
     }
 
     pub fn apply_animations(

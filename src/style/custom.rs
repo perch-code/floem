@@ -6,8 +6,6 @@
 //! - [`CustomStyle`] - Base trait for defining custom style types
 //! - [`CustomStylable`] - Trait for views that can accept custom styling
 
-use std::rc::Rc;
-
 use floem_reactive::UpdaterEffect;
 
 use crate::layout::responsive::ScreenSize;
@@ -329,12 +327,9 @@ pub trait CustomStyle: Default + Clone + Into<Style> + From<Style> {
     /// // Note: Actual property types vary by custom style implementation
     /// # let _ = label_custom_style;
     /// ```
-    fn transition<P: StyleProp>(self, _prop: P, transition: Transition) -> Self {
-        let mut self_style: Style = self.into();
-        self_style
-            .map_mut()
-            .insert(P::prop_ref().info().transition_key, Rc::new(transition));
-        self_style.into()
+    fn transition<P: StyleProp>(self, prop: P, transition: Transition) -> Self {
+        let self_style: Style = self.into();
+        self_style.transition(prop, transition).into()
     }
 }
 

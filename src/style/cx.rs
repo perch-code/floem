@@ -213,7 +213,21 @@ impl<'a> StyleCx<'a> {
         // ─────────────────────────────────────────────────────────────────────
         // Phase 2: Build interaction state for selector matching
         // ─────────────────────────────────────────────────────────────────────
-        let view_interact_state = Self::get_interact_state(window_state, view_id);
+        let need_structural = {
+            let vs = view_state.borrow();
+            let view_class = view.borrow().view_class();
+            let mut classes: SmallVec<[StyleClassRef; 4]> =
+                SmallVec::with_capacity(vs.classes.len() + usize::from(view_class.is_some()));
+            classes.extend(vs.classes.iter().copied());
+            if let Some(vc) = view_class {
+                classes.push(vc);
+            }
+            vs.style.any_has_structural_selectors()
+                || class_context.has_structural_selectors()
+                || class_context.class_has_structural_selectors(&classes)
+        };
+        let view_interact_state =
+            Self::get_interact_state_inner(window_state, view_id, need_structural);
         let now = window_state.frame_start;
 
         Self {
@@ -249,8 +263,8 @@ impl<'a> StyleCx<'a> {
             let selectors = vs.has_style_selectors;
 
             // Build the full class list: view's classes + view type class
-            let mut all_classes =
-                Vec::with_capacity(vs.classes.len() + usize::from(view_class.is_some()));
+            let mut all_classes: SmallVec<[StyleClassRef; 4]> =
+                SmallVec::with_capacity(vs.classes.len() + usize::from(view_class.is_some()));
             all_classes.extend(vs.classes.iter().copied());
             if let Some(vc) = view_class {
                 all_classes.push(vc);
@@ -266,14 +280,40 @@ impl<'a> StyleCx<'a> {
             }
         }
 
-        if let Some(changed) = &self.reason.classes_changed
+        let propagate_class_cx_without_restyle = if let Some(changed) = &self.reason.classes_changed
             && !changed.iter().any(|c| classes.contains(c))
         {
             self.reason
                 .clear_flag(StyleReasonFlags::CLASS_CONTEXT_CHANGE);
-        }
+            true
+        } else {
+            false
+        };
 
         if self.reason.is_empty() {
+            if propagate_class_cx_without_restyle {
+                let (old_class_context, direct_style) = {
+                    let vs = view_state.borrow();
+                    let direct = vs
+                        .combined_style
+                        .has_class_maps
+                        .then(|| vs.combined_style.clone());
+                    (vs.class_cx.clone(), direct)
+                };
+                if let Some(direct) = direct_style {
+                    Style::apply_only_class_maps(&mut self.class_context, &direct);
+                }
+                let changed_classes = self.class_context.class_maps_eq(&old_class_context);
+                if !changed_classes.is_empty() {
+                    view_state.borrow_mut().class_cx = self.class_context.clone();
+                    for child in view_id.children() {
+                        self.window_state.mark_style_dirty_with(
+                            child.get_element_id(),
+                            StyleReason::class_cx(changed_classes.clone()),
+                        );
+                    }
+                }
+            }
             return;
         }
 
@@ -287,21 +327,25 @@ impl<'a> StyleCx<'a> {
             use super::cache::StyleCacheKey;
 
             // Get metadata without cloning the full style
-            let (style_hash, cacheable) = {
+            let (style_hash, cacheable, has_responsive) = {
                 let mut vs = view_state.borrow_mut();
                 let style_hash = vs.style_content_hash();
-                let cacheable =
-                    vs.style_is_cacheable() && !self.class_context.has_structural_selectors();
-                (style_hash, cacheable)
+                let cacheable = vs.style_is_cacheable()
+                    && !self.class_context.has_structural_selectors()
+                    && !self.class_context.class_has_structural_selectors(&classes);
+                let has_responsive = vs.style_has_responsive_selectors()
+                    || self.class_context.class_has_responsive_selectors(&classes);
+                (style_hash, cacheable, has_responsive)
             };
 
             let cache_key = if cacheable {
-                Some(StyleCacheKey::new_from_hash(
+                Some(StyleCacheKey::new_from_hash_responsive(
                     style_hash,
                     &self.view_interact_state,
                     self.window_state.screen_size_bp,
                     &classes,
                     &self.class_context,
+                    has_responsive,
                 ))
             } else {
                 None
@@ -377,17 +421,26 @@ impl<'a> StyleCx<'a> {
         if did_refresh_style {
             self.direct = view_state.borrow().combined_style.clone();
 
-            // Capture the inner map pointer before updating so we can detect whether
-            // inherited properties actually changed.
+            // Capture the previous inherited map before updating so we can detect whether
+            // inherited properties actually changed (comparing values, not just merge_id,
+            // to avoid false subtree cascades when a container restyles e.g. on :hover).
             let old_inherited_map = view_state.borrow().style_cx.clone();
             // Propagate inherited properties to children (separate from class context)
             Style::apply_only_inherited(&mut self.inherited, &self.direct);
-            let inherited_changed = self.inherited.merge_id() != old_inherited_map.merge_id();
+            let inherited_changed = self.inherited.merge_id() != old_inherited_map.merge_id()
+                && !self.inherited.inherited_equal(&old_inherited_map);
+            if !inherited_changed {
+                // Keep the exact same Rc & merge_id so children's StyleCache fast-path hits.
+                self.inherited = old_inherited_map;
+            }
 
             let old_class_context = view_state.borrow().class_cx.clone();
             Style::apply_only_class_maps(&mut self.class_context, &self.direct);
             let changed_classes = self.class_context.class_maps_eq(&old_class_context);
             let class_context_changed = !changed_classes.is_empty();
+            if !class_context_changed {
+                self.class_context = old_class_context;
+            }
 
             // ─────────────────────────────────────────────────────────────────────
             // Phase 5.5: Propagate changes to children if needed
@@ -409,9 +462,13 @@ impl<'a> StyleCx<'a> {
             }
 
             // Compute the final style by merging inherited context with direct style
-            let mut computed_style = self.inherited.clone();
-            computed_style.apply_mut(&self.direct);
-            computed_style = computed_style.with_inherited_context(&self.inherited);
+            let computed_style = if self.direct.map.is_empty() {
+                self.inherited.clone()
+            } else {
+                let mut computed = self.inherited.clone();
+                computed.apply_mut(&self.direct);
+                computed.with_inherited_context(&self.inherited)
+            };
 
             // ─────────────────────────────────────────────────────────────────────
             // Phase 6: Update window and view state.
@@ -441,7 +498,28 @@ impl<'a> StyleCx<'a> {
             let mut vs = view_state.borrow_mut();
             self.direct = vs.combined_style.clone();
             self.inherited = vs.style_cx.clone();
-            self.class_context = vs.class_cx.clone();
+            if propagate_class_cx_without_restyle {
+                let old_class_context = vs.class_cx.clone();
+                if self.direct.has_class_maps {
+                    Style::apply_only_class_maps(&mut self.class_context, &self.direct);
+                }
+                let changed_classes = self.class_context.class_maps_eq(&old_class_context);
+                if !changed_classes.is_empty() {
+                    vs.class_cx = self.class_context.clone();
+                    drop(vs);
+                    for child in view_id.children() {
+                        self.window_state.mark_style_dirty_with(
+                            child.get_element_id(),
+                            StyleReason::class_cx(changed_classes.clone()),
+                        );
+                    }
+                    vs = view_state.borrow_mut();
+                } else {
+                    self.class_context = old_class_context;
+                }
+            } else {
+                self.class_context = vs.class_cx.clone();
+            }
             vs.style_interaction_cx = InheritedInteractionCx {
                 disabled: self.view_interact_state.is_disabled,
                 selected: self.view_interact_state.is_selected,
@@ -459,32 +537,49 @@ impl<'a> StyleCx<'a> {
             {
                 let mut vs = view_state.borrow_mut();
 
-                // Clone the computed style to avoid borrow conflicts with the mutable
-                // borrow needed for the extractors. This includes animated values.
-                let computed = vs.computed_style.clone();
+                let computed_id = vs.computed_style.merge_id();
+                let skip_extract = computed_id == vs.last_extracted_computed_id
+                    && !self.reason.has_transition()
+                    && !vs.has_active_transitions
+                    && !vs.computed_style.has_context_values();
 
-                // Layout properties (padding, margin, size, etc.)
-                vs.layout_props
-                    .read_explicit(&computed, &self.now, &mut transitioning);
+                if !skip_extract {
+                    // Clone the computed style to avoid borrow conflicts with the mutable
+                    // borrow needed for the extractors. This includes animated values.
+                    let computed = vs.computed_style.clone();
 
-                // View style properties (background, border, etc.)
-                need_paint |=
-                    vs.view_style_props
-                        .read_explicit(&computed, &self.now, &mut transitioning);
+                    // Layout properties (padding, margin, size, etc.)
+                    let layout_changed =
+                        vs.layout_props
+                            .read_explicit(&computed, &self.now, &mut transitioning);
 
-                // Transform properties (translate, scale, rotation)
-                let mut box_tree_changed = false;
-                box_tree_changed |=
-                    vs.view_transform_props
-                        .read_explicit(&computed, &self.now, &mut transitioning);
-                if box_tree_changed {
-                    view_id.request_box_tree_update_for_view();
-                }
+                    // View style properties (background, border, etc.)
+                    need_paint |=
+                        vs.view_style_props
+                            .read_explicit(&computed, &self.now, &mut transitioning);
 
-                let old_cursor = vs.style_cursor;
-                if old_cursor != computed.builtin().cursor() {
-                    vs.style_cursor = computed.builtin().cursor();
-                    self.window_state.needs_cursor_resolution = true;
+                    // Transform properties (translate, scale, rotation)
+                    let box_tree_changed = vs.view_transform_props.read_explicit(
+                        &computed,
+                        &self.now,
+                        &mut transitioning,
+                    );
+                    if box_tree_changed || layout_changed {
+                        vs.box_props_dirty = true;
+                    }
+                    if box_tree_changed {
+                        view_id.request_box_tree_update_for_view();
+                    }
+
+                    let old_cursor = vs.style_cursor;
+                    let new_cursor = computed.builtin().cursor();
+                    if old_cursor != new_cursor {
+                        vs.style_cursor = new_cursor;
+                        self.window_state.needs_cursor_resolution = true;
+                    }
+
+                    vs.last_extracted_computed_id = computed_id;
+                    vs.has_active_transitions = transitioning;
                 }
             }
 
@@ -520,7 +615,9 @@ impl<'a> StyleCx<'a> {
                 .mark_descendants_with_selector_dirty(view_id, super::StyleSelector::Disabled);
         }
 
-        CaptureState::capture_style(view_id, self, view_state.borrow().computed_style.clone());
+        if self.window_state.capture.is_some() {
+            CaptureState::capture_style(view_id, self, view_state.borrow().computed_style.clone());
+        }
 
         if did_refresh_style || self.reason.has_transition() || self.reason.has_visiblity() {
             // ─────────────────────────────────────────────────────────────────────
@@ -568,8 +665,9 @@ impl<'a> StyleCx<'a> {
                 let mut vs = view_state.borrow_mut();
                 let is_hidden_final = self.view_interact_state.is_hidden
                     || display_override.is_some_and(|d| d == taffy::Display::None);
-                let mut taffy_style = vs.combined_style.to_taffy_style();
-                vs.layout_props.apply_to_taffy_style(&mut taffy_style);
+                let mut taffy_style = vs
+                    .combined_style
+                    .to_taffy_style_with_layout_props(&vs.layout_props);
                 if let Some(display_override) = display_override {
                     taffy_style.display = display_override;
                 }
@@ -709,10 +807,7 @@ impl<'a> StyleCx<'a> {
     }
 
     pub fn style(&self) -> Style {
-        self.inherited
-            .clone()
-            .apply(self.direct.clone())
-            .with_inherited_context(&self.inherited)
+        self.current_view.state().borrow().computed_style.clone()
     }
 
     pub fn direct_style(&self) -> &Style {
@@ -742,52 +837,50 @@ impl<'a> StyleCx<'a> {
         window_state: &WindowState,
         id: impl Into<crate::ElementId>,
     ) -> InteractionState {
+        Self::get_interact_state_inner(window_state, id, true)
+    }
+
+    pub(crate) fn get_interact_state_inner(
+        window_state: &WindowState,
+        id: impl Into<crate::ElementId>,
+        compute_structural_index: bool,
+    ) -> InteractionState {
         let id: crate::ElementId = id.into();
         let view_id = id.owning_id();
-        let style_parent = view_id
-            .state()
-            .borrow()
-            .style_cx_parent
-            .or_else(|| view_id.parent());
-        let parent_override = {
+        let (style_parent, parent_override) = {
             let view_state = view_id.state();
             let view_state = view_state.borrow();
-            view_state.parent_set_style_interaction
+            (
+                view_state.style_cx_parent.or_else(|| view_id.parent()),
+                view_state.parent_set_style_interaction,
+            )
         };
         let parent_cx = style_parent
             .map(|p| p.state().borrow().style_interaction_cx)
             .unwrap_or_default();
-        // TODO: use box tree child order instead
-        let (child_index, sibling_count) = if let Some(parent) = style_parent {
-            // When using a custom style parent, the styled view may not be a direct
-            // child of that parent (e.g. list item wrappers). Use the nearest
-            // ancestor that is directly under the style parent for structural index.
-            let indexed_child = parent.with_children(|siblings| {
-                if siblings.contains(&view_id) {
-                    Some(view_id)
-                } else {
-                    let mut cursor = view_id.parent();
-                    while let Some(ancestor) = cursor {
-                        if ancestor.parent() == Some(parent) {
-                            return Some(ancestor);
-                        }
-                        cursor = ancestor.parent();
-                    }
-                    None
-                }
-            });
-
-            parent.with_children(|siblings| {
-                (
-                    indexed_child
-                        .and_then(|id| siblings.iter().position(|child| *child == id))
-                        .map(|i| i + 1),
-                    siblings.len(),
-                )
-            })
-        } else {
-            (None, 0)
-        };
+        // Only scan sibling list when structural selectors (:first-child, :nth-child, etc.)
+        // are actually present on this view or its class context (avoids O(N^2) styling).
+        let (child_index, sibling_count) =
+            if compute_structural_index && let Some(parent) = style_parent {
+                parent.with_children(|siblings| {
+                    let pos = siblings
+                        .iter()
+                        .position(|child| *child == view_id)
+                        .or_else(|| {
+                            let mut cursor = view_id.parent();
+                            while let Some(ancestor) = cursor {
+                                if ancestor.parent() == Some(parent) {
+                                    return siblings.iter().position(|child| *child == ancestor);
+                                }
+                                cursor = ancestor.parent();
+                            }
+                            None
+                        });
+                    (pos.map(|i| i + 1), siblings.len())
+                })
+            } else {
+                (None, 0)
+            };
 
         InteractionState {
             is_selected: parent_override.selected | parent_cx.selected,

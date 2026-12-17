@@ -663,11 +663,15 @@ pub fn resolve_nested_maps(
         class_context,
         &mut selectors,
     );
-    selectors |= class_style.selectors();
     let view_style = resolve_style(style, interact_state, screen_size_bp, &mut selectors);
-    let result = class_style
-        .apply(view_style)
-        .with_inherited_context(inherited_context);
+    let result = match class_style {
+        Some(class_style) => {
+            selectors |= class_style.selectors();
+            class_style.apply(view_style)
+        }
+        None => view_style,
+    }
+    .with_inherited_context(inherited_context);
     result.run_deferred_effects();
     let _ = effect_context;
     (result, selectors)
@@ -679,13 +683,20 @@ fn resolve_classes(
     screen_size_bp: ScreenSizeBp,
     class_context: &Style,
     selectors: &mut StyleSelectors,
-) -> Style {
-    let mut result = Style::with_capacity(classes.len());
+) -> Option<Style> {
+    if classes.is_empty() || !class_context.has_class_maps {
+        return None;
+    }
+
+    let mut result: Option<Style> = None;
 
     for class in classes {
         if let Some(map) = class_context.get_nested_map(class.key) {
-            let resolved = resolve_style(map.clone(), interact_state, screen_size_bp, selectors);
-            result.apply_mut(&resolved);
+            let resolved = resolve_style(map, interact_state, screen_size_bp, selectors);
+            match &mut result {
+                Some(acc) => acc.apply_mut(&resolved),
+                None => result = Some(resolved),
+            }
         }
     }
 
@@ -720,6 +731,11 @@ fn resolve_selectors(
         style.compute_selectors_slow()
     );
 
+    // Fast path: no selectors (state, responsive, or structural) at all.
+    if style.cached_selectors.is_empty() && !style.has_structural {
+        return style;
+    }
+
     const MAX_DEPTH: u32 = 20;
     let mut depth = 0;
 
@@ -734,7 +750,9 @@ fn resolve_selectors(
         // Apply structural selectors (:first-child, :last-child, :nth-child(...))
         // before state selectors so nested :hover/:focus inside structural maps can
         // be discovered and applied in the same resolution loop.
-        if let Some(structural_rules) = extract_structural_selectors(&mut style) {
+        if style.has_structural
+            && let Some(structural_rules) = extract_structural_selectors(&mut style)
+        {
             for (selector, map) in structural_rules {
                 if selector.matches(interact_state.child_index, interact_state.sibling_count) {
                     style.apply_mut(map.as_ref());
@@ -744,7 +762,9 @@ fn resolve_selectors(
         }
 
         // Apply responsive selectors (parameterized)
-        if let Some(responsive_rules) = extract_responsive_selectors(&mut style) {
+        if style.has_responsive
+            && let Some(responsive_rules) = extract_responsive_selectors(&mut style)
+        {
             for (selector, map) in responsive_rules {
                 if selector.matches(interact_state.window_width) {
                     style.apply_mut(map.as_ref());
@@ -764,61 +784,80 @@ fn resolve_selectors(
             }
         };
 
+        let present = style.cached_selectors;
+
         // Apply screen size breakpoints
-        if apply_nested(&mut style, screen_size_bp_to_key(screen_size_bp)) {
+        if present.has_responsive()
+            && apply_nested(&mut style, screen_size_bp_to_key(screen_size_bp))
+        {
             changed = true;
         }
 
         // DarkMode
-        if interact_state.is_dark_mode && apply_nested(&mut style, StyleSelector::DarkMode.to_key())
+        if interact_state.is_dark_mode
+            && present.has(StyleSelector::DarkMode)
+            && apply_nested(&mut style, StyleSelector::DarkMode.to_key())
         {
             changed = true;
         }
 
         // Disabled state
-        if interact_state.is_disabled || style.get(Disabled) {
-            if apply_nested(&mut style, StyleSelector::Disabled.to_key()) {
+        let is_disabled = interact_state.is_disabled || style.get(Disabled);
+        if is_disabled {
+            if present.has(StyleSelector::Disabled)
+                && apply_nested(&mut style, StyleSelector::Disabled.to_key())
+            {
                 changed = true;
             }
         } else {
             // Selected
-            if (interact_state.is_selected || style.get(Selected))
+            if present.has(StyleSelector::Selected)
+                && (interact_state.is_selected || style.get(Selected))
                 && apply_nested(&mut style, StyleSelector::Selected.to_key())
             {
                 changed = true;
             }
 
             // Hover
-            if interact_state.is_hovered && apply_nested(&mut style, StyleSelector::Hover.to_key())
+            if interact_state.is_hovered
+                && present.has(StyleSelector::Hover)
+                && apply_nested(&mut style, StyleSelector::Hover.to_key())
             {
                 changed = true;
             }
 
             // File Hover
             if interact_state.is_file_hover
+                && present.has(StyleSelector::FileHover)
                 && apply_nested(&mut style, StyleSelector::FileHover.to_key())
             {
                 changed = true;
             }
 
             // Focus states
-            if interact_state.is_focused && apply_nested(&mut style, StyleSelector::Focus.to_key())
+            if interact_state.is_focused
+                && present.has(StyleSelector::Focus)
+                && apply_nested(&mut style, StyleSelector::Focus.to_key())
             {
                 changed = true;
             }
 
             if interact_state.is_focus_within
+                && present.has(StyleSelector::FocusWithin)
                 && apply_nested(&mut style, StyleSelector::FocusWithin.to_key())
             {
                 changed = true;
             }
 
             if interact_state.is_focused && interact_state.using_keyboard_navigation {
-                if apply_nested(&mut style, StyleSelector::FocusVisible.to_key()) {
+                if present.has(StyleSelector::FocusVisible)
+                    && apply_nested(&mut style, StyleSelector::FocusVisible.to_key())
+                {
                     changed = true;
                 }
 
                 if interact_state.is_active
+                    && present.has(StyleSelector::Active)
                     && apply_nested(&mut style, StyleSelector::Active.to_key())
                 {
                     changed = true;
@@ -828,6 +867,7 @@ fn resolve_selectors(
             // Active (mouse)
             if interact_state.is_active
                 && !interact_state.using_keyboard_navigation
+                && present.has(StyleSelector::Active)
                 && apply_nested(&mut style, StyleSelector::Active.to_key())
             {
                 changed = true;
@@ -844,6 +884,11 @@ fn resolve_selectors(
 
 fn extract_structural_selectors(style: &mut Style) -> Option<StructuralSelectorRules> {
     let key = structural_selectors_key();
+    if !style.map.contains_key(&key) {
+        style.has_structural = false;
+        return None;
+    }
+    style.has_structural = false;
     style
         .map_mut()
         .remove(&key)
@@ -852,10 +897,58 @@ fn extract_structural_selectors(style: &mut Style) -> Option<StructuralSelectorR
 
 fn extract_responsive_selectors(style: &mut Style) -> Option<ResponsiveSelectorRules> {
     let key = responsive_selectors_key();
+    if !style.map.contains_key(&key) {
+        style.has_responsive = false;
+        return None;
+    }
+    style.has_responsive = false;
     style
         .map_mut()
         .remove(&key)
         .map(|rc| take_any::<ResponsiveSelectors>(rc).0)
+}
+
+type ContextOverrideEntry = (usize, StyleKey, Option<Rc<dyn Any>>);
+
+std::thread_local! {
+    static EMPTY_STYLE_MAP: Rc<FxHashMap<StyleKey, Rc<dyn Any>>> =
+        Rc::new(fx_hash_map_with_capacity(0));
+    /// Active key overrides for zero-clone `ContextValue` resolution.
+    /// Entries are `(map_ptr, key, replacement_value)` where `None` hides the key
+    /// from `self.map` so lookups fall through to `inherited_context`.
+    static CONTEXT_OVERRIDES: std::cell::RefCell<SmallVec<[ContextOverrideEntry; 4]>> =
+        std::cell::RefCell::new(SmallVec::new());
+    static CONTEXT_OVERRIDE_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+struct ContextOverrideGuard;
+
+impl ContextOverrideGuard {
+    #[inline]
+    fn push(map_ptr: usize, key: StyleKey, value: Option<Rc<dyn Any>>) -> Self {
+        CONTEXT_OVERRIDES.with_borrow_mut(|stack| stack.push((map_ptr, key, value)));
+        CONTEXT_OVERRIDE_DEPTH.with(|d| d.set(d.get() + 1));
+        Self
+    }
+
+    #[inline]
+    fn set_top(&self, value: Option<Rc<dyn Any>>) {
+        CONTEXT_OVERRIDES.with_borrow_mut(|stack| {
+            if let Some(last) = stack.last_mut() {
+                last.2 = value;
+            }
+        });
+    }
+}
+
+impl Drop for ContextOverrideGuard {
+    #[inline]
+    fn drop(&mut self) {
+        CONTEXT_OVERRIDES.with_borrow_mut(|stack| {
+            stack.pop();
+        });
+        CONTEXT_OVERRIDE_DEPTH.with(|d| d.set(d.get() - 1));
+    }
 }
 
 #[derive(Clone)]
@@ -864,6 +957,9 @@ pub struct Style {
     inherited_context: Option<Rc<FxHashMap<StyleKey, Rc<dyn Any>>>>,
     /// Deterministic identity for style merges.
     merge_id: u64,
+    /// Conservative 128-bit bloom filter of keys present in `map` (and `inherited_context`).
+    /// If `(key_bloom & key.bloom_bit()) == 0`, the key is guaranteed absent without touching `map`.
+    key_bloom: u128,
     /// Cached flag indicating whether this style contains any class maps.
     /// This enables O(1) early-exit in `apply_only_class_maps` for the common case
     /// where a view's style has no class definitions.
@@ -872,6 +968,12 @@ pub struct Style {
     /// This enables O(1) early-exit in `apply_only_inherited` for the common case
     /// where a view's style has no inherited properties.
     has_inherited: bool,
+    /// Cached flag indicating whether this style contains any transition entries.
+    has_transitions: bool,
+    /// Cached flag indicating whether this style contains structural selectors.
+    has_structural: bool,
+    /// Cached flag indicating whether this style contains parameterized responsive selectors.
+    has_responsive: bool,
     /// Cached bitmask of which selectors are present in this style (including nested).
     /// Updated incrementally when selectors are added via `apply_iter`, `set_selector`, etc.
     /// Enables O(1) checks in `resolve_selectors` to skip absent selectors.
@@ -894,17 +996,24 @@ impl Default for Style {
 
 impl Style {
     fn with_capacity(capacity: usize) -> Self {
-        let effect_context = floem_reactive::Runtime::get_current_effect();
-        let map = Rc::new(fx_hash_map_with_capacity(capacity));
+        let map = if capacity == 0 {
+            EMPTY_STYLE_MAP.with(Rc::clone)
+        } else {
+            Rc::new(fx_hash_map_with_capacity(capacity))
+        };
         Self {
             merge_id: next_style_merge_id(),
+            key_bloom: 0,
             map,
             inherited_context: None,
             has_class_maps: false,
             has_inherited: false,
+            has_transitions: false,
+            has_structural: false,
+            has_responsive: false,
             cached_selectors: StyleSelectors::empty(),
             has_context_values: false,
-            effect_context,
+            effect_context: None,
         }
     }
 
@@ -912,11 +1021,47 @@ impl Style {
         Rc::make_mut(&mut self.map)
     }
 
+    #[inline]
+    fn prepare_map_mut(&mut self, extra: usize) -> &mut FxHashMap<StyleKey, Rc<dyn Any>> {
+        if Rc::strong_count(&self.map) > 1 {
+            let mut cloned = fx_hash_map_with_capacity(self.map.len() + extra);
+            for (k, v) in self.map.iter() {
+                cloned.insert(*k, Rc::clone(v));
+            }
+            self.map = Rc::new(cloned);
+        }
+        let map = Rc::get_mut(&mut self.map).unwrap();
+        if extra > 0 {
+            map.reserve(extra);
+        }
+        map
+    }
+
+    #[inline]
+    fn insert_entry(&mut self, key: StyleKey, value: Rc<dyn Any>) {
+        self.key_bloom |= key.bloom_bit();
+        self.map_mut().insert(key, value);
+    }
+
+    #[inline]
+    pub(crate) fn might_contain_key(&self, key: StyleKey) -> bool {
+        (self.key_bloom & key.bloom_bit()) != 0 || CONTEXT_OVERRIDE_DEPTH.get() != 0
+    }
+
+    #[inline]
+    pub(crate) fn has_transitions(&self) -> bool {
+        self.has_transitions
+    }
+
     pub fn new() -> Self {
         Self::with_capacity(0)
     }
 
     pub(crate) fn with_inherited_context(mut self, inherited: &Style) -> Self {
+        self.key_bloom |= inherited.key_bloom;
+        if !inherited.map.is_empty() {
+            self.merge_id = combine_merge_ids(self.merge_id, inherited.merge_id);
+        }
         self.inherited_context = Some(inherited.map.clone());
         self
     }
@@ -933,8 +1078,7 @@ impl Style {
                 let StyleKeyInfo::Prop(info) = k.info else {
                     continue;
                 };
-                to.map_mut()
-                    .insert(*k, (info.resolve_inherited_any)(&**v, from));
+                to.insert_entry(*k, (info.resolve_inherited_any)(&**v, from));
                 to.has_inherited = true;
             }
             to.merge_id = combine_merge_ids(to.merge_id, from.merge_id);
@@ -960,9 +1104,7 @@ impl Style {
                     let StyleKeyInfo::Prop(info) = k.info else {
                         continue;
                     };
-                    new_style
-                        .map_mut()
-                        .insert(*k, (info.resolve_inherited_any)(&**v, from));
+                    new_style.insert_entry(*k, (info.resolve_inherited_any)(&**v, from));
                     new_style.has_inherited = true;
                 }
                 new_style.merge_id = combine_merge_ids(new_style.merge_id, from.merge_id);
@@ -1017,10 +1159,37 @@ impl Style {
     /// Styles with structural selectors depend on `child_index`/`sibling_count` which are
     /// per-position values not captured in the cache key, so they must be excluded from caching.
     pub(crate) fn has_structural_selectors(&self) -> bool {
-        self.map.contains_key(&structural_selectors_key())
+        self.has_structural
+    }
+
+    pub(crate) fn class_has_structural_selectors(&self, classes: &[StyleClassRef]) -> bool {
+        if !self.has_class_maps || classes.is_empty() {
+            return false;
+        }
+        classes.iter().any(|class| {
+            self.map
+                .get(&class.key)
+                .and_then(|v| v.downcast_ref::<Style>())
+                .is_some_and(|s| s.has_structural)
+        })
+    }
+
+    pub(crate) fn class_has_responsive_selectors(&self, classes: &[StyleClassRef]) -> bool {
+        if !self.has_class_maps || classes.is_empty() {
+            return false;
+        }
+        classes.iter().any(|class| {
+            self.map
+                .get(&class.key)
+                .and_then(|v| v.downcast_ref::<Style>())
+                .is_some_and(|s| s.has_responsive || s.cached_selectors.has_responsive())
+        })
     }
 
     pub fn class_maps_eq(&self, other: &Style) -> SmallVec<[StyleClassRef; 4]> {
+        if Rc::ptr_eq(&self.map, &other.map) {
+            return SmallVec::new();
+        }
         // Pass 1: every Class entry in self must exist in other
         let mut changed = SmallVec::new();
         for (k, v) in self.map.iter() {
@@ -1030,6 +1199,9 @@ impl Style {
 
             match other.map.get(k) {
                 Some(other_v) => {
+                    if Rc::ptr_eq(v, other_v) {
+                        continue;
+                    }
                     let v_style = v.downcast_ref::<Style>().unwrap();
                     let other_v_style = other_v.downcast_ref::<Style>().unwrap();
 
@@ -1058,15 +1230,48 @@ impl Style {
     }
 
     pub(crate) fn get_transition<P: StyleProp>(&self) -> Option<Transition> {
+        if !self.has_transitions {
+            return None;
+        }
         self.map
             .get(&P::prop_ref().info().transition_key)
             .map(|v| v.downcast_ref::<Transition>().unwrap().clone())
     }
 
+    #[inline]
+    fn resolve_override_entry(map_ptr: usize, key: StyleKey) -> Option<Option<Rc<dyn Any>>> {
+        if CONTEXT_OVERRIDE_DEPTH.with(|d| d.get()) == 0 {
+            return None;
+        }
+        CONTEXT_OVERRIDES.with_borrow(|stack| {
+            for (ptr, k, val) in stack.iter().rev() {
+                if *ptr == map_ptr && *k == key {
+                    return Some(val.clone());
+                }
+            }
+            None
+        })
+    }
+
     fn get_prop_from_map<P: StyleProp>(
         map: &FxHashMap<StyleKey, Rc<dyn Any>>,
         context_style: &Style,
+        check_overrides: bool,
     ) -> Option<P::Type> {
+        if check_overrides
+            && let Some(overridden) =
+                Self::resolve_override_entry(context_style.map_ptr(), P::key())
+        {
+            return overridden.and_then(|v| {
+                match v.downcast_ref::<StyleMapValue<P::Type>>().unwrap() {
+                    StyleMapValue::Animated(v) | StyleMapValue::Val(v) => Some(v.clone()),
+                    StyleMapValue::Context(context_value) => {
+                        Some(context_value.resolve(context_style))
+                    }
+                    StyleMapValue::Unset => None,
+                }
+            });
+        }
         map.get(&P::key()).and_then(
             |v| match v.downcast_ref::<StyleMapValue<P::Type>>().unwrap() {
                 StyleMapValue::Animated(v) | StyleMapValue::Val(v) => Some(v.clone()),
@@ -1079,7 +1284,21 @@ impl Style {
     fn get_style_value_from_map<P: StyleProp>(
         map: &FxHashMap<StyleKey, Rc<dyn Any>>,
         context_style: &Style,
+        check_overrides: bool,
     ) -> Option<StyleValue<P::Type>> {
+        if check_overrides
+            && let Some(overridden) =
+                Self::resolve_override_entry(context_style.map_ptr(), P::key())
+        {
+            return overridden.map(
+                |v| match v.downcast_ref::<StyleMapValue<P::Type>>().unwrap() {
+                    StyleMapValue::Val(v) => StyleValue::Val(v.clone()),
+                    StyleMapValue::Animated(v) => StyleValue::Animated(v.clone()),
+                    StyleMapValue::Context(v) => StyleValue::Val(v.resolve(context_style)),
+                    StyleMapValue::Unset => StyleValue::Unset,
+                },
+            );
+        }
         map.get(&P::key()).map(
             |v| match v.downcast_ref::<StyleMapValue<P::Type>>().unwrap() {
                 StyleMapValue::Val(v) => StyleValue::Val(v.clone()),
@@ -1095,19 +1314,31 @@ impl Style {
     }
 
     pub(crate) fn get_prop<P: StyleProp>(&self) -> Option<P::Type> {
-        Self::get_prop_from_map::<P>(&self.map, self).or_else(|| {
+        if !self.might_contain_key(P::key()) {
+            return None;
+        }
+        Self::get_prop_from_map::<P>(&self.map, self, true).or_else(|| {
+            if !P::prop_ref().info().inherited {
+                return None;
+            }
             self.inherited_context
                 .as_ref()
-                .and_then(|map| Self::get_prop_from_map::<P>(map, self))
+                .and_then(|map| Self::get_prop_from_map::<P>(map, self, false))
         })
     }
 
     pub(crate) fn get_prop_style_value<P: StyleProp>(&self) -> StyleValue<P::Type> {
-        Self::get_style_value_from_map::<P>(&self.map, self)
+        if !self.might_contain_key(P::key()) {
+            return StyleValue::Base;
+        }
+        Self::get_style_value_from_map::<P>(&self.map, self, true)
             .or_else(|| {
+                if !P::prop_ref().info().inherited {
+                    return StyleValue::Base.into();
+                }
                 self.inherited_context
                     .as_ref()
-                    .and_then(|map| Self::get_style_value_from_map::<P>(map, self))
+                    .and_then(|map| Self::get_style_value_from_map::<P>(map, self, false))
             })
             .unwrap_or(StyleValue::Base)
     }
@@ -1233,6 +1464,8 @@ impl Style {
 
     fn set_structural_selector(&mut self, selector: StructuralSelector, map: Style) {
         self.cached_selectors |= map.cached_selectors;
+        self.has_structural = true;
+        self.has_responsive |= map.has_responsive;
         let key = structural_selectors_key();
         let mut rules = self
             .map_mut()
@@ -1240,14 +1473,15 @@ impl Style {
             .map(|current| take_any::<StructuralSelectors>(current).0)
             .unwrap_or_default();
         rules.push((selector, Rc::new(map)));
-        self.map_mut()
-            .insert(key, Rc::new(StructuralSelectors(rules)));
+        self.insert_entry(key, Rc::new(StructuralSelectors(rules)));
         self.merge_id = next_style_merge_id();
     }
 
     fn set_responsive_selector(&mut self, selector: ResponsiveSelector, map: Style) {
         self.cached_selectors |= StyleSelectors::RESPONSIVE;
         self.cached_selectors |= map.cached_selectors;
+        self.has_structural |= map.has_structural;
+        self.has_responsive = true;
         let key = responsive_selectors_key();
         let mut rules = self
             .map_mut()
@@ -1255,8 +1489,7 @@ impl Style {
             .map(|current| take_any::<ResponsiveSelectors>(current).0)
             .unwrap_or_default();
         rules.push((selector, Rc::new(map)));
-        self.map_mut()
-            .insert(key, Rc::new(ResponsiveSelectors(rules)));
+        self.insert_entry(key, Rc::new(ResponsiveSelectors(rules)));
         self.merge_id = next_style_merge_id();
     }
 
@@ -1265,6 +1498,8 @@ impl Style {
         if let StyleKeyInfo::Selector(sel) = key.info {
             self.cached_selectors |= *sel;
             self.cached_selectors |= map.cached_selectors;
+            self.has_structural |= map.has_structural;
+            self.has_responsive |= map.has_responsive;
         }
         let value = if let Some(current) = self.map_mut().remove(&key) {
             let mut current: Style = take_any(current);
@@ -1273,7 +1508,7 @@ impl Style {
         } else {
             Rc::new(map)
         };
-        self.map_mut().insert(key, value);
+        self.insert_entry(key, value);
         self.merge_id = next_style_merge_id();
     }
 
@@ -1283,13 +1518,13 @@ impl Style {
     }
 
     pub fn debug_group<G: StyleDebugGroup>(mut self, _group: G) -> Self {
-        self.map_mut().insert(G::key(), Rc::new(true));
+        self.insert_entry(G::key(), Rc::new(true));
         self.merge_id = next_style_merge_id();
         self
     }
 
     pub fn unset_debug_group<G: StyleDebugGroup>(mut self, _group: G) -> Self {
-        self.map_mut().insert(G::key(), Rc::new(false));
+        self.insert_entry(G::key(), Rc::new(false));
         self.merge_id = next_style_merge_id();
         self
     }
@@ -1306,7 +1541,14 @@ impl Style {
         if self.effect_context.is_none() && source_effect_context.is_some() {
             self.effect_context = source_effect_context;
         }
+        let (lower, _) = iter.size_hint();
+        let mut iter = iter.peekable();
+        if iter.peek().is_none() {
+            return;
+        }
+        let _ = self.prepare_map_mut(lower);
         for (k, v) in iter {
+            self.key_bloom |= k.bloom_bit();
             match k.info {
                 StyleKeyInfo::Class(..) | StyleKeyInfo::Selector(..) => {
                     // Track class maps for O(1) early-exit in apply_only_class_maps
@@ -1318,6 +1560,8 @@ impl Style {
                         self.cached_selectors |= *sel;
                         if let Some(nested) = v.downcast_ref::<Style>() {
                             self.cached_selectors |= nested.cached_selectors;
+                            self.has_structural |= nested.has_structural;
+                            self.has_responsive |= nested.has_responsive;
                         }
                     }
                     if let Some(existing_rc) = self.map_mut().remove(k) {
@@ -1334,10 +1578,12 @@ impl Style {
                     }
                 }
                 StyleKeyInfo::StructuralSelectors => {
+                    self.has_structural = true;
                     // Propagate nested selectors from structural rules
                     let rules = &v.downcast_ref::<StructuralSelectors>().unwrap().0;
                     for (_, nested) in rules {
                         self.cached_selectors |= nested.cached_selectors;
+                        self.has_responsive |= nested.has_responsive;
                     }
                     let merged = if let Some(current) = self.map_mut().remove(k) {
                         let new_rules = &v.downcast_ref::<StructuralSelectors>().unwrap().0;
@@ -1351,11 +1597,13 @@ impl Style {
                     self.map_mut().insert(*k, merged);
                 }
                 StyleKeyInfo::ResponsiveSelectors => {
+                    self.has_responsive = true;
                     self.cached_selectors |= StyleSelectors::RESPONSIVE;
                     // Propagate nested selectors from responsive rules
                     let rules = &v.downcast_ref::<ResponsiveSelectors>().unwrap().0;
                     for (_, nested) in rules {
                         self.cached_selectors |= nested.cached_selectors;
+                        self.has_structural |= nested.has_structural;
                     }
                     let merged = if let Some(current) = self.map_mut().remove(k) {
                         let new_rules = &v.downcast_ref::<ResponsiveSelectors>().unwrap().0;
@@ -1383,7 +1631,11 @@ impl Style {
                     };
                     self.map_mut().insert(*k, merged);
                 }
-                StyleKeyInfo::Transition | StyleKeyInfo::DebugGroup(..) => {
+                StyleKeyInfo::Transition => {
+                    self.has_transitions = true;
+                    self.map_mut().insert(*k, v.clone());
+                }
+                StyleKeyInfo::DebugGroup(..) => {
                     self.map_mut().insert(*k, v.clone());
                 }
                 StyleKeyInfo::Prop(info) => {
@@ -1398,14 +1650,38 @@ impl Style {
     }
 
     pub(crate) fn apply_mut(&mut self, over: &Style) {
-        // FAST PATH: identical semantic payload identity
-        if self.merge_id == over.merge_id {
+        // FAST PATH: identical semantic payload identity or empty override
+        if self.merge_id == over.merge_id || over.map.is_empty() {
+            if self.effect_context.is_none() && over.effect_context.is_some() {
+                self.effect_context = over.effect_context.clone();
+            }
+            return;
+        }
+        // FAST PATH: applying onto an empty style — share the inner Rc directly.
+        if self.map.is_empty() {
+            self.map = over.map.clone();
+            self.key_bloom |= over.key_bloom;
+            self.has_class_maps = over.has_class_maps;
+            self.has_inherited = over.has_inherited;
+            self.has_transitions = over.has_transitions;
+            self.has_structural = over.has_structural;
+            self.has_responsive = over.has_responsive;
+            self.cached_selectors = over.cached_selectors;
+            self.has_context_values = over.has_context_values;
+            if self.effect_context.is_none() && over.effect_context.is_some() {
+                self.effect_context = over.effect_context.clone();
+            }
+            self.merge_id = combine_merge_ids(self.merge_id, over.merge_id);
             return;
         }
         let over_merge_id = over.merge_id;
         let effect_context = over.effect_context.clone();
         self.apply_iter(over.map.iter(), effect_context);
+        self.key_bloom |= over.key_bloom;
         self.has_context_values |= over.has_context_values;
+        self.has_transitions |= over.has_transitions;
+        self.has_structural |= over.has_structural;
+        self.has_responsive |= over.has_responsive;
         self.merge_id = combine_merge_ids(self.merge_id, over_merge_id);
     }
 
@@ -2283,20 +2559,47 @@ impl TransformProps {
     }
 
     pub fn affine(&self, size: kurbo::Size, resolve_cx: &FontSizeCx) -> Affine {
-        let mut result = Affine::IDENTITY;
+        // Fast path for the >99% of views with no CSS transform (avoids resolving lengths/cloning).
+        if self.translate_x.is_default()
+            && self.translate_y.is_default()
+            && self.rotation.is_default()
+            && self.scale_x.is_default()
+            && self.scale_y.is_default()
+            && self.transform.is_default()
+        {
+            return Affine::IDENTITY;
+        }
+
         // CANONICAL ORDER (matches CSS individual properties):
         // 1. translate → 2. rotate → 3. scale → 4. transform property
-
-        // 1. Translate
         let transform_x = self.translate_x().resolve(size.width, resolve_cx);
         let transform_y = self.translate_y().resolve(size.height, resolve_cx);
-        result *= Affine::translate(Vec2 {
-            x: transform_x,
-            y: transform_y,
-        });
+        let rotation = self.rotation().to_radians();
+        let scale_x_pct = self.scale_x().0;
+        let scale_y_pct = self.scale_y().0;
+        let custom = self.transform();
+
+        // Fast path for the >99% of views with no CSS transform.
+        if transform_x == 0.0
+            && transform_y == 0.0
+            && rotation == 0.0
+            && scale_x_pct == 100.0
+            && scale_y_pct == 100.0
+            && custom == Affine::IDENTITY
+        {
+            return Affine::IDENTITY;
+        }
+
+        let mut result = if transform_x != 0.0 || transform_y != 0.0 {
+            Affine::translate(Vec2 {
+                x: transform_x,
+                y: transform_y,
+            })
+        } else {
+            Affine::IDENTITY
+        };
 
         // 2. Rotate (around rotate_about anchor)
-        let rotation = self.rotation().to_radians();
         if rotation != 0.0 {
             let rotate_about = self.rotate_about();
             let (rotate_x_frac, rotate_y_frac) = rotate_about.as_fractions();
@@ -2310,8 +2613,8 @@ impl TransformProps {
         }
 
         // 3. Scale (around scale_about anchor)
-        let scale_x = self.scale_x().0 / 100.;
-        let scale_y = self.scale_y().0 / 100.;
+        let scale_x = scale_x_pct / 100.;
+        let scale_y = scale_y_pct / 100.;
         if scale_x != 1.0 || scale_y != 1.0 {
             let scale_about = self.scale_about();
             let (scale_x_frac, scale_y_frac) = scale_about.as_fractions();
@@ -2325,7 +2628,9 @@ impl TransformProps {
         }
 
         // 4. Apply custom transform property last
-        result *= self.transform();
+        if custom != Affine::IDENTITY {
+            result *= custom;
+        }
         result
     }
 
@@ -2335,6 +2640,10 @@ impl TransformProps {
         resolve_cx: &FontSizeCx,
     ) -> Option<RoundedRect> {
         use Overflow::*;
+
+        if self.overflow_x.is_default() && self.overflow_y.is_default() {
+            return None;
+        }
 
         let (overflow_x, overflow_y) = (self.overflow_x(), self.overflow_y());
 
@@ -2455,6 +2764,9 @@ impl Style {
     }
 
     fn push_deferred_effect(mut self, effect: DeferredStyleEffect) -> Self {
+        if self.effect_context.is_none() {
+            self.effect_context = floem_reactive::Runtime::get_current_effect();
+        }
         let mut effects = self
             .map
             .get(&DEFERRED_EFFECTS_KEY)
@@ -2462,8 +2774,7 @@ impl Style {
             .cloned()
             .unwrap_or_default();
         effects.push(effect);
-        self.map_mut()
-            .insert(DEFERRED_EFFECTS_KEY, Rc::new(effects));
+        self.insert_entry(DEFERRED_EFFECTS_KEY, Rc::new(effects));
         self.merge_id = next_style_merge_id();
         self
     }
@@ -2546,39 +2857,35 @@ impl Style {
             StyleValue::Animated(value) => StyleMapValue::Animated(value),
             StyleValue::Context(value) => {
                 self.has_context_values = true;
+                if self.effect_context.is_none() {
+                    self.effect_context = floem_reactive::Runtime::get_current_effect();
+                }
                 let previous_value = previous_value.clone();
                 StyleMapValue::Context(ContextValue::new(move |style| {
-                    let mut base_style = style.clone();
-                    base_style.map_mut().remove(&P::key());
-                    // A deferred value for property `P` is allowed to read `P` from context,
-                    // e.g. `FontSize := FontSize * 0.8`. If we resolved against the current
-                    // style as-is, that lookup would see the context expression we are
-                    // installing right now and recurse forever.
-                    //
-                    // Instead, same-prop context reads resolve against the previous effective
-                    // value for `P`: the previous local value if there was one, otherwise the
-                    // inherited fallback carried by `Style`.
-                    if let Some(previous_value) = previous_value.clone() {
-                        let previous_value = match previous_value
+                    // Hide `P` from `style.map` via thread-local override stack
+                    // instead of cloning the entire `FxHashMap`.
+                    let guard = ContextOverrideGuard::push(style.map_ptr(), P::key(), None);
+                    if let Some(previous_value) = previous_value.as_ref() {
+                        let resolved_prev = match previous_value
                             .downcast_ref::<StyleMapValue<P::Type>>()
                             .unwrap()
                         {
                             StyleMapValue::Val(value) | StyleMapValue::Animated(value) => {
-                                Some(value.clone())
+                                Some(Rc::new(StyleMapValue::Val(value.clone())) as Rc<dyn Any>)
                             }
                             StyleMapValue::Context(context_value) => {
-                                Some(context_value.resolve(&base_style))
+                                Some(Rc::new(StyleMapValue::Val(context_value.resolve(style)))
+                                    as Rc<dyn Any>)
                             }
                             StyleMapValue::Unset => None,
                         };
-
-                        if let Some(previous_value) = previous_value {
-                            base_style
-                                .map_mut()
-                                .insert(P::key(), Rc::new(StyleMapValue::Val(previous_value)));
+                        if resolved_prev.is_some() {
+                            guard.set_top(resolved_prev);
                         }
                     }
-                    value.resolve(&base_style)
+                    let result = value.resolve(style);
+                    drop(guard);
+                    result
                 }))
             }
             StyleValue::Unset => StyleMapValue::Unset,
@@ -2593,15 +2900,15 @@ impl Style {
         if P::prop_ref().info().inherited {
             self.has_inherited = true;
         }
-        self.map_mut().insert(P::key(), Rc::new(insert));
+        self.insert_entry(P::key(), Rc::new(insert));
         self.merge_id = next_style_merge_id();
         self
     }
 
     /// Sets a transition animation for a specific style property.
     pub fn transition<P: StyleProp>(mut self, _prop: P, transition: Transition) -> Self {
-        self.map_mut()
-            .insert(P::prop_ref().info().transition_key, Rc::new(transition));
+        self.has_transitions = true;
+        self.insert_entry(P::prop_ref().info().transition_key, Rc::new(transition));
         self.merge_id = next_style_merge_id();
         self
     }
@@ -3623,6 +3930,43 @@ impl Style {
         let line_height = builtin.line_height();
         let line_height = line_height.resolve(font_size as f32);
         FontSizeCx::new(font_size, line_height as f64)
+    }
+
+    /// Build a `TaffyStyle` using pre-extracted `LayoutProps` directly, avoiding
+    /// 28 redundant HashMap lookups that `apply_to_taffy_style` would overwrite.
+    pub(crate) fn to_taffy_style_with_layout_props(
+        &self,
+        layout_props: &LayoutProps,
+    ) -> TaffyStyle {
+        let style = self.builtin();
+        let mut taffy = TaffyStyle {
+            display: style.display(),
+            overflow: taffy::Point {
+                x: self.get(OverflowX),
+                y: self.get(OverflowY),
+            },
+            position: style.position(),
+            flex_direction: style.flex_direction(),
+            flex_wrap: style.flex_wrap(),
+            justify_content: style.justify_content(),
+            justify_self: style.justify_self(),
+            justify_items: style.justify_items(),
+            align_items: style.align_items(),
+            align_content: style.align_content(),
+            align_self: style.align_self(),
+            aspect_ratio: style.aspect_ratio(),
+            grid_template_rows: style.grid_template_rows(),
+            grid_template_columns: style.grid_template_columns(),
+            grid_row: style.grid_row(),
+            grid_column: style.grid_column(),
+            grid_auto_rows: style.grid_auto_rows(),
+            grid_auto_columns: style.grid_auto_columns(),
+            grid_auto_flow: style.grid_auto_flow(),
+            scrollbar_width: style.scrollbar_width().0 as f32,
+            ..Default::default()
+        };
+        layout_props.apply_to_taffy_style(&mut taffy);
+        taffy
     }
 
     pub fn to_taffy_style(&self) -> TaffyStyle {

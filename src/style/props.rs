@@ -361,6 +361,10 @@ pub trait StylePropReader {
 
     fn get(state: &Self::State) -> Self::Type;
     fn new() -> Self::State;
+    #[inline]
+    fn is_default(_state: &Self::State) -> bool {
+        false
+    }
 }
 
 impl<P: StyleProp> StylePropReader for P {
@@ -368,26 +372,55 @@ impl<P: StyleProp> StylePropReader for P {
     type Type = P::Type;
 
     // returns true if the value has changed
+    #[inline]
     fn read(
         state: &mut Self::State,
         style: &Style,
         now: &Instant,
         request_transition: &mut bool,
     ) -> bool {
+        // Ultra-fast path: key is guaranteed absent from style (via 128-bit bloom filter),
+        // the extractor already holds the default value, and there are no transitions.
+        if !style.might_contain_key(P::key()) {
+            if state.1.is_default() && !style.has_transitions() && state.1.is_idle() {
+                state.1.mark_initial();
+                return false;
+            }
+            // Key is absent from style, but we either had a non-default value or transition state.
+            state.1.read(style.get_transition::<P>());
+            let mut changed = false;
+            if !state.1.is_default {
+                let new = P::default_value();
+                if new != state.0 {
+                    state.1.transition(&Self::get(state), &new);
+                    state.0 = new;
+                    changed = true;
+                }
+                state.1.set_is_default(true);
+            }
+            return changed | state.1.step(now, request_transition);
+        }
+
         // get the style property
         let style_value = style.get_prop_style_value::<P>();
         let mut prop_animated = false;
-        let new = match style_value {
+        let (new, is_default) = match style_value {
             StyleValue::Context(_) => {
                 unreachable!("context values should resolve during property reads")
             }
             StyleValue::Animated(val) => {
                 *request_transition = true;
                 prop_animated = true;
-                val
+                (val, false)
             }
-            StyleValue::Val(val) => val,
-            StyleValue::Unset | StyleValue::Base => P::default_value(),
+            StyleValue::Val(val) => (val, false),
+            StyleValue::Unset | StyleValue::Base => {
+                if state.1.is_default() && !style.has_transitions() && state.1.is_idle() {
+                    state.1.mark_initial();
+                    return false;
+                }
+                (P::default_value(), true)
+            }
         };
         // set the transition state to the transition if one is found
         state.1.read(style.get_transition::<P>());
@@ -400,10 +433,12 @@ impl<P: StyleProp> StylePropReader for P {
         } else if prop_animated {
             state.0 = new;
         }
+        state.1.set_is_default(is_default);
         changed | state.1.step(now, request_transition)
     }
 
     // get the current value from the transition state if one is active, else just return the value that was read from the style map
+    #[inline]
     fn get(state: &Self::State) -> Self::Type {
         state.1.get(&state.0)
     }
@@ -411,27 +446,45 @@ impl<P: StyleProp> StylePropReader for P {
     fn new() -> Self::State {
         (P::default_value(), TransitionState::default())
     }
+
+    #[inline]
+    fn is_default(state: &Self::State) -> bool {
+        state.1.is_default()
+    }
 }
 
 impl<P: StyleProp> StylePropReader for Option<P> {
     type State = Option<P::Type>;
     type Type = Option<P::Type>;
+    #[inline]
     fn read(
         state: &mut Self::State,
         style: &Style,
         _now: &Instant,
         _transition: &mut bool,
     ) -> bool {
+        if !style.might_contain_key(P::key()) {
+            if state.is_none() {
+                return false;
+            }
+            *state = None;
+            return true;
+        }
         let new = style.get_prop::<P>();
         let changed = new != *state;
         *state = new;
         changed
     }
+    #[inline]
     fn get(state: &Self::State) -> Self::Type {
         state.clone()
     }
     fn new() -> Self::State {
         None
+    }
+    #[inline]
+    fn is_default(state: &Self::State) -> bool {
+        state.is_none()
     }
 }
 
@@ -451,11 +504,17 @@ impl<R: StylePropReader> Debug for ExtractorField<R> {
 }
 
 impl<R: StylePropReader> ExtractorField<R> {
+    #[inline]
     pub fn read(&mut self, style: &Style, now: &Instant, request_transition: &mut bool) -> bool {
         R::read(&mut self.state, style, now, request_transition)
     }
+    #[inline]
     pub fn get(&self) -> R::Type {
         R::get(&self.state)
+    }
+    #[inline]
+    pub fn is_default(&self) -> bool {
+        R::is_default(&self.state)
     }
     #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
@@ -639,6 +698,14 @@ pub struct StyleKey {
 }
 
 impl StyleKey {
+    #[inline]
+    pub(crate) fn bloom_bit(self) -> u128 {
+        let p = self.info as *const StyleKeyInfo as usize;
+        // Mix the static pointer address into a 7-bit bucket (0..127).
+        let h = (p.wrapping_mul(0x9e37_79b9_7f4a_7c15_u64 as usize)) >> (usize::BITS - 7);
+        1u128 << h
+    }
+
     pub(crate) fn debug_any(&self, value: &dyn Any) -> String {
         match self.info {
             StyleKeyInfo::Selector(selectors) => selectors.debug_string(),

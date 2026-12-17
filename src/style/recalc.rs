@@ -347,6 +347,7 @@ impl StyleReason {
     pub fn for_children(&self) -> StyleReason {
         let mut out = self.clone();
         out.targets.clear();
+        out.classes_changed = None;
         out.flags.remove(StyleReasonFlags::TARGET);
         out.flags.remove(StyleReasonFlags::TRANSITION);
         out.flags.remove(StyleReasonFlags::ANIMATION);
@@ -354,6 +355,10 @@ impl StyleReason {
         out.flags.remove(StyleReasonFlags::VIEW_STYLE);
         // visibility is handled later
         out.flags.remove(StyleReasonFlags::VISIBILITY);
+        // Inherited properties and class context changes are propagated
+        // selectively in StyleCx::style_view only when they actually change.
+        out.flags.remove(StyleReasonFlags::INHERITED_CHANGE);
+        out.flags.remove(StyleReasonFlags::CLASS_CONTEXT_CHANGE);
 
         if let Some(selectors) = out.selectors {
             let propagating = selectors.propagating();
@@ -363,6 +368,8 @@ impl StyleReason {
             } else {
                 out.selectors = Some(propagating);
             }
+        } else {
+            out.flags.remove(StyleReasonFlags::SELECTOR);
         }
 
         out

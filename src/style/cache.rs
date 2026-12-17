@@ -38,13 +38,13 @@ use crate::layout::responsive::ScreenSizeBp;
 use crate::style::{InteractionState, StyleClassRef};
 
 /// Maximum number of hash buckets in the cache.
-const MAX_CACHE_BUCKETS: usize = 256;
+const MAX_CACHE_BUCKETS: usize = 1024;
 
 /// Maximum entries per bucket (handles hash collisions).
 const MAX_ENTRIES_PER_BUCKET: usize = 4;
 
-/// Target number of entries when pruning.
-const PRUNE_TARGET: usize = 192;
+/// Target number of entries when pruning (~25% eviction instead of 81% thrashing).
+const PRUNE_TARGET: usize = 3072;
 
 /// A style's inner map, held weakly by the cache.
 type StyleMap = FxHashMap<StyleKey, Rc<dyn Any>>;
@@ -118,11 +118,37 @@ impl StyleCacheKey {
         classes: &[StyleClassRef],
         class_context: &Style,
     ) -> Self {
+        Self::new_from_hash_responsive(
+            style_hash,
+            interact_state,
+            screen_size_bp,
+            classes,
+            class_context,
+            true,
+        )
+    }
+
+    pub fn new_from_hash_responsive(
+        style_hash: u64,
+        interact_state: &InteractionState,
+        screen_size_bp: ScreenSizeBp,
+        classes: &[StyleClassRef],
+        class_context: &Style,
+        has_responsive: bool,
+    ) -> Self {
         Self {
             style_hash,
             interaction_bits: interact_state.to_bits(),
-            screen_size: screen_size_bp,
-            window_width_bits: interact_state.window_width.to_bits(),
+            screen_size: if has_responsive {
+                screen_size_bp
+            } else {
+                ScreenSizeBp::Xs
+            },
+            window_width_bits: if has_responsive {
+                interact_state.window_width.to_bits()
+            } else {
+                0
+            },
             classes_hash: hash_classes(classes),
             class_context_ptr: class_context.map_ptr(),
             _class_context_pin: pin(class_context),
@@ -596,6 +622,10 @@ impl Style {
     pub fn inherited_equal(&self, other: &Style) -> bool {
         use crate::style::props::StyleKeyInfo;
 
+        if Rc::ptr_eq(&self.map, &other.map) {
+            return true;
+        }
+
         // Compare only inherited properties
         for (key, value) in self.map.iter() {
             if let StyleKeyInfo::Prop(prop_info) = key.info
@@ -603,7 +633,9 @@ impl Style {
             {
                 // Check if other has this property with equal value
                 if let Some(other_value) = other.map.get(key) {
-                    if !(prop_info.eq_any)(value.as_ref(), other_value.as_ref()) {
+                    if !Rc::ptr_eq(value, other_value)
+                        && !(prop_info.eq_any)(value.as_ref(), other_value.as_ref())
+                    {
                         return false;
                     }
                 } else {
