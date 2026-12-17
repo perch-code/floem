@@ -81,6 +81,38 @@ impl Default for TestRoot {
     }
 }
 
+/// Per-phase timing breakdown for a headless frame.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct FrameTimings {
+    pub event_dispatch: std::time::Duration,
+    pub update_messages: std::time::Duration,
+    pub style: std::time::Duration,
+    pub taffy_layout: std::time::Duration,
+    pub box_tree_sync: std::time::Duration,
+    pub box_tree_commit: std::time::Duration,
+    pub paint_order: std::time::Duration,
+    pub paint_cpu: std::time::Duration,
+    pub gpu_finish: std::time::Duration,
+    pub painted_nodes: usize,
+    pub total: std::time::Duration,
+}
+
+impl std::ops::AddAssign for FrameTimings {
+    fn add_assign(&mut self, rhs: Self) {
+        self.event_dispatch += rhs.event_dispatch;
+        self.update_messages += rhs.update_messages;
+        self.style += rhs.style;
+        self.taffy_layout += rhs.taffy_layout;
+        self.box_tree_sync += rhs.box_tree_sync;
+        self.box_tree_commit += rhs.box_tree_commit;
+        self.paint_order += rhs.paint_order;
+        self.paint_cpu += rhs.paint_cpu;
+        self.gpu_finish += rhs.gpu_finish;
+        self.painted_nodes += rhs.painted_nodes;
+        self.total += rhs.total;
+    }
+}
+
 /// Result of an event dispatch operation.
 #[derive(Debug, Clone)]
 pub struct EventResult {
@@ -151,6 +183,9 @@ impl HeadlessHarness {
     /// Set the window scale factor.
     pub fn set_scale(&mut self, scale: f64) -> &mut Self {
         self.window_handle.os_scale(scale);
+        let eff = self.window_handle.window_state.effective_scale();
+        let phys = self.window_handle.window_state.root_size * scale;
+        self.window_handle.paint_state.resize(eff, phys);
         self
     }
 
@@ -545,6 +580,108 @@ impl HeadlessHarness {
     /// verify paint order.
     pub fn paint(&mut self) {
         self.window_handle.paint();
+    }
+
+    /// Attach a headless GPU VgerRenderer to this harness for offscreen rendering
+    /// and exact pixel capture.
+    #[cfg(all(
+        not(feature = "vello"),
+        not(feature = "skia"),
+        not(target_arch = "wasm32")
+    ))]
+    pub fn enable_headless_vger(&mut self) -> Result<(), String> {
+        let scale = self.window_handle.window_state.effective_scale();
+        let size =
+            self.window_handle.window_state.root_size * self.window_handle.window_state.os_scale;
+        let paint_state = crate::context::PaintState::new_headless_vger(scale, size, 0.0)?;
+        self.window_handle.paint_state = paint_state;
+        Ok(())
+    }
+
+    /// Paint the current frame and read back exact RGBA8 pixels (requires `enable_headless_vger`).
+    pub fn render_to_rgba(&mut self) -> Option<(u32, u32, Vec<u8>)> {
+        let img = self.window_handle.paint_to_image()?;
+        Some((
+            img.image.width,
+            img.image.height,
+            img.image.data.data().to_vec(),
+        ))
+    }
+
+    /// Run a timed update + paint frame (without CPU pixel readback).
+    pub fn update_and_paint_timed(&mut self) -> FrameTimings {
+        let t0 = std::time::Instant::now();
+        let mut timings = self.window_handle.process_update_timed();
+        let (_, paint_order, paint_cpu, gpu_finish, painted_nodes) =
+            self.window_handle.paint_timed(false);
+        timings.paint_order = paint_order;
+        timings.paint_cpu = paint_cpu;
+        timings.gpu_finish = gpu_finish;
+        timings.painted_nodes = painted_nodes;
+        timings.total = t0.elapsed();
+        timings
+    }
+
+    /// Dispatch an event, process all updates, and paint one frame with full per-phase timing.
+    pub fn dispatch_and_paint_timed(&mut self, event: Event) -> FrameTimings {
+        let t0 = std::time::Instant::now();
+        let te = std::time::Instant::now();
+        self.window_handle.event(event);
+        let event_dur = te.elapsed();
+        let mut timings = self.window_handle.process_update_timed();
+        timings.event_dispatch = event_dur;
+        if self.window_handle.window_state.request_paint {
+            self.window_handle.window_state.request_paint = false;
+            let (_, paint_order, paint_cpu, gpu_finish, painted_nodes) =
+                self.window_handle.paint_timed(false);
+            timings.paint_order = paint_order;
+            timings.paint_cpu = paint_cpu;
+            timings.gpu_finish = gpu_finish;
+            timings.painted_nodes = painted_nodes;
+        }
+        timings.total = t0.elapsed();
+        timings
+    }
+
+    /// Paint the current frame unconditionally with timing.
+    pub fn paint_timed(&mut self) -> FrameTimings {
+        let t0 = std::time::Instant::now();
+        let (_, paint_order, paint_cpu, gpu_finish, painted_nodes) =
+            self.window_handle.paint_timed(false);
+        FrameTimings {
+            paint_order,
+            paint_cpu,
+            gpu_finish,
+            painted_nodes,
+            total: t0.elapsed(),
+            ..Default::default()
+        }
+    }
+
+    /// Resize the window and run a timed update + paint frame.
+    pub fn resize_and_paint_timed(&mut self, width: f64, height: f64) -> FrameTimings {
+        let t0 = std::time::Instant::now();
+        self.window_handle.size(Size::new(width, height));
+        let mut timings = self.window_handle.process_update_timed();
+        self.window_handle.window_state.request_paint = false;
+        let (_, paint_order, paint_cpu, gpu_finish, painted_nodes) =
+            self.window_handle.paint_timed(false);
+        timings.paint_order = paint_order;
+        timings.paint_cpu = paint_cpu;
+        timings.gpu_finish = gpu_finish;
+        timings.painted_nodes = painted_nodes;
+        timings.total = t0.elapsed();
+        timings
+    }
+
+    /// Simulate pointer move with per-phase timing.
+    pub fn pointer_move_timed(&mut self, x: f64, y: f64) -> FrameTimings {
+        self.dispatch_and_paint_timed(create_pointer_move(x, y))
+    }
+
+    /// Simulate scroll down with per-phase timing.
+    pub fn scroll_down_timed(&mut self, x: f64, y: f64, amount: f64) -> FrameTimings {
+        self.dispatch_and_paint_timed(create_scroll_event(x, y, 0.0, -amount))
     }
 }
 

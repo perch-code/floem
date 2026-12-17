@@ -40,7 +40,8 @@ pub struct VgerRenderer {
     device: Arc<Device>,
     #[allow(unused)]
     queue: Arc<Queue>,
-    surface: Surface<'static>,
+    surface: Option<Surface<'static>>,
+    offscreen_target: Option<(u32, u32, wgpu::Texture, wgpu::TextureView)>,
     vger: Vger,
     alt_vger: Option<Vger>,
     config: SurfaceConfiguration,
@@ -128,7 +129,79 @@ impl VgerRenderer {
         Ok(Self {
             device,
             queue,
-            surface,
+            surface: Some(surface),
+            offscreen_target: None,
+            vger,
+            alt_vger: None,
+            scale,
+            config,
+            transform: Affine::IDENTITY,
+            clips: Clips::default(),
+            last_scissor: None,
+            solid_paints: FxHashMap::default(),
+            alpha: 1.0,
+            alphas: Vec::new(),
+            capture: false,
+            font_embolden,
+            adapter,
+        })
+    }
+
+    pub fn new_headless(
+        gpu_resources: GpuResources,
+        width: u32,
+        height: u32,
+        scale: f64,
+        font_embolden: f32,
+    ) -> Result<Self> {
+        let GpuResources {
+            adapter,
+            device,
+            queue,
+            ..
+        } = gpu_resources;
+
+        if adapter.get_info().device_type == DeviceType::Cpu {
+            return Err(anyhow::anyhow!("only cpu adapter found"));
+        }
+
+        let mut required_downlevel_flags = wgpu::DownlevelFlags::empty();
+        required_downlevel_flags.set(wgpu::DownlevelFlags::VERTEX_STORAGE, true);
+
+        if !adapter
+            .get_downlevel_capabilities()
+            .flags
+            .contains(required_downlevel_flags)
+        {
+            return Err(anyhow::anyhow!(
+                "adapter doesn't support required downlevel flags"
+            ));
+        }
+
+        let device = Arc::new(device);
+        let queue = Arc::new(queue);
+        let texture_format = TextureFormat::Rgba8Unorm;
+        let width = width.max(1);
+        let height = height.max(1);
+
+        let config = SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format: texture_format,
+            width,
+            height,
+            present_mode: wgpu::PresentMode::AutoVsync,
+            alpha_mode: wgpu::CompositeAlphaMode::Auto,
+            view_formats: vec![],
+            desired_maximum_frame_latency: 1,
+        };
+
+        let vger = floem_vger_rs::Vger::new(device.clone(), queue.clone(), texture_format);
+
+        Ok(Self {
+            device,
+            queue,
+            surface: None,
+            offscreen_target: None,
             vger,
             alt_vger: None,
             scale,
@@ -149,7 +222,11 @@ impl VgerRenderer {
         if width != self.config.width || height != self.config.height {
             self.config.width = width.max(1);
             self.config.height = height.max(1);
-            self.surface.configure(&self.device, &self.config);
+            if let Some(surface) = &self.surface {
+                surface.configure(&self.device, &self.config);
+            } else {
+                self.offscreen_target = None;
+            }
         }
         self.scale = scale;
     }
@@ -422,17 +499,19 @@ impl VgerRenderer {
 
 impl Renderer for VgerRenderer {
     fn begin(&mut self, capture: bool) {
-        // Switch to the capture Vger if needed
+        // Switch to the capture Vger if needed (not needed headless since primary is Rgba8Unorm)
         if self.capture != capture {
             self.capture = capture;
-            if self.alt_vger.is_none() {
-                self.alt_vger = Some(floem_vger_rs::Vger::new(
-                    self.device.clone(),
-                    self.queue.clone(),
-                    TextureFormat::Rgba8Unorm,
-                ));
+            if self.surface.is_some() {
+                if self.alt_vger.is_none() {
+                    self.alt_vger = Some(floem_vger_rs::Vger::new(
+                        self.device.clone(),
+                        self.queue.clone(),
+                        TextureFormat::Rgba8Unorm,
+                    ));
+                }
+                mem::swap(&mut self.vger, self.alt_vger.as_mut().unwrap())
             }
-            mem::swap(&mut self.vger, self.alt_vger.as_mut().unwrap())
         }
 
         self.transform = Affine::IDENTITY;
@@ -976,23 +1055,22 @@ impl Renderer for VgerRenderer {
     fn finish(&mut self) -> Option<peniko::ImageBrush> {
         if self.capture {
             self.render_image()
-        } else {
-            let frame = match self.surface.get_current_texture() {
+        } else if let Some(surface) = &self.surface {
+            let frame = match surface.get_current_texture() {
                 Ok(frame) => frame,
                 Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
-                    self.surface.configure(&self.device, &self.config);
+                    surface.configure(&self.device, &self.config);
                     return None;
                 }
                 _ => return None,
             };
-
-            let view = frame
+            let texture_view = frame
                 .texture
                 .create_view(&wgpu::TextureViewDescriptor::default());
-
             let desc = wgpu::RenderPassDescriptor {
+                label: None,
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
+                    view: &texture_view,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
@@ -1000,15 +1078,67 @@ impl Renderer for VgerRenderer {
                     },
                     depth_slice: None,
                 })],
-                ..Default::default()
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
             };
 
             self.vger.encode(&desc);
             frame.present();
             None
+        } else {
+            let (w, h) = (self.config.width, self.config.height);
+            let needs_alloc = self
+                .offscreen_target
+                .as_ref()
+                .is_none_or(|(tw, th, _, _)| *tw != w || *th != h);
+            if needs_alloc {
+                let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+                    size: wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    label: Some("headless_offscreen_target"),
+                    view_formats: &[TextureFormat::Rgba8Unorm],
+                });
+                let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                self.offscreen_target = Some((w, h, texture, view));
+            }
+            let view = &self.offscreen_target.as_ref().unwrap().3;
+            let desc = wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            };
+            self.vger.encode(&desc);
+            let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+            None
         }
     }
 
+    /// Fades what is drawn until the matching [`pop_layer`] by `alpha`.
+    ///
+    /// vger has no layers, so the blend mode and the clip are ignored and
+    /// the contents are not flattened first: where two children inside a
+    /// faded view overlap, the one behind shows through.
+    ///
+    /// [`pop_layer`]: Renderer::pop_layer
     fn push_layer(
         &mut self,
         _blend: impl Into<peniko::BlendMode>,

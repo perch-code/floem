@@ -644,6 +644,16 @@ impl PaintState {
         Self::Initialized { renderer }
     }
 
+    #[cfg(all(
+        not(feature = "vello"),
+        not(feature = "skia"),
+        not(target_arch = "wasm32")
+    ))]
+    pub fn new_headless_vger(scale: f64, size: Size, font_embolden: f32) -> Result<Self, String> {
+        let renderer = Renderer::new_headless_vger(scale, size, font_embolden)?;
+        Ok(Self::Initialized { renderer })
+    }
+
     pub(crate) fn renderer(&self) -> &Renderer {
         match self {
             PaintState::PendingGpuResources { renderer, .. } => renderer,

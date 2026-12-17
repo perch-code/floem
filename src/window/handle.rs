@@ -863,6 +863,38 @@ impl WindowHandle {
     }
 
     pub fn paint(&mut self) -> Option<peniko::ImageBrush> {
+        let capture = self.window_state.capture.is_some();
+        self.paint_inner(capture).0
+    }
+
+    pub(crate) fn paint_to_image(&mut self) -> Option<peniko::ImageBrush> {
+        self.paint_inner(true).0
+    }
+
+    pub(crate) fn paint_timed(
+        &mut self,
+        capture: bool,
+    ) -> (
+        Option<peniko::ImageBrush>,
+        Duration,
+        Duration,
+        Duration,
+        usize,
+    ) {
+        let (img, order, cpu, finish, nodes) = self.paint_inner(capture);
+        (img, order, cpu, finish, nodes)
+    }
+
+    fn paint_inner(
+        &mut self,
+        capture: bool,
+    ) -> (
+        Option<peniko::ImageBrush>,
+        Duration,
+        Duration,
+        Duration,
+        usize,
+    ) {
         // Create GlobalPaintCx (global/shared state)
         let mut cx = crate::paint::GlobalPaintCx {
             window_state: &mut self.window_state,
@@ -872,9 +904,7 @@ impl WindowHandle {
             record_paint_order: crate::paint::is_paint_order_tracking_enabled(),
         };
 
-        cx.paint_state
-            .renderer_mut()
-            .begin(cx.window_state.capture.is_some());
+        cx.paint_state.renderer_mut().begin(capture);
 
         // Background fill (unchanged)
         if !self.transparent {
@@ -891,14 +921,106 @@ impl WindowHandle {
         }
 
         // Paint main tree with overlays using explicit traversal
-        cx.paint_with_traversal(self.id);
+        let (paint_order_dur, paint_cpu_dur, painted_nodes) =
+            cx.paint_with_traversal_timed(self.id);
 
         self.window.pre_present_notify();
         let root_element_id = cx.window_state.root_view_id.get_element_id();
         let event = Event::Window(WindowEvent::UpdatePhase(UpdatePhaseEvent::PaintPresent));
         GlobalEventCx::new(cx.window_state, root_element_id, event).route_window_event();
 
-        cx.paint_state.renderer_mut().finish()
+        let t_finish = Instant::now();
+        let img = cx.paint_state.renderer_mut().finish();
+        let finish_dur = t_finish.elapsed();
+        (
+            img,
+            paint_order_dur,
+            paint_cpu_dur,
+            finish_dur,
+            painted_nodes,
+        )
+    }
+
+    pub(crate) fn process_update_timed(&mut self) -> crate::headless::FrameTimings {
+        let mut timings = crate::headless::FrameTimings::default();
+        let t_sched = Instant::now();
+        self.process_scheduled_updates();
+        timings.update_messages += t_sched.elapsed();
+
+        loop {
+            loop {
+                let t = Instant::now();
+                self.process_update_messages();
+                timings.update_messages += t.elapsed();
+
+                let needs_style = self.needs_style();
+                let needs_layout = self.needs_layout();
+                let needs_box_update = self.needs_box_tree_update();
+                let needs_box = self.needs_box_tree_commit();
+                let has_pending_box_updates =
+                    !self.window_state.views_needing_box_tree_update.is_empty();
+                if !needs_layout
+                    && !needs_style
+                    && !needs_box
+                    && !has_pending_box_updates
+                    && !needs_box_update
+                {
+                    break;
+                }
+
+                if needs_style {
+                    let t = Instant::now();
+                    self.style();
+                    timings.style += t.elapsed();
+                }
+
+                if self.needs_layout() {
+                    let t_taffy = Instant::now();
+                    self.window_state.compute_layout();
+                    timings.taffy_layout += t_taffy.elapsed();
+
+                    let t_sync = Instant::now();
+                    self.window_state.update_box_tree_from_layout();
+                    timings.box_tree_sync += t_sync.elapsed();
+
+                    let root_element_id = self.window_state.root_view_id.get_element_id();
+                    let event = Event::Window(WindowEvent::UpdatePhase(UpdatePhaseEvent::Layout));
+                    GlobalEventCx::new(&mut self.window_state, root_element_id, event)
+                        .route_window_event();
+                }
+
+                if self.needs_box_tree_update() {
+                    let t = Instant::now();
+                    self.update_box_tree_from_layout();
+                    timings.box_tree_sync += t.elapsed();
+                }
+
+                if !self.window_state.views_needing_box_tree_update.is_empty() {
+                    let t = Instant::now();
+                    self.process_pending_box_tree_updates();
+                    timings.box_tree_sync += t.elapsed();
+                }
+
+                if self.needs_box_tree_commit() {
+                    let t = Instant::now();
+                    self.commit_box_tree();
+                    timings.box_tree_commit += t.elapsed();
+                }
+            }
+            if !self.has_deferred_update_messages() {
+                break;
+            }
+            let t = Instant::now();
+            self.process_deferred_update_messages();
+            timings.update_messages += t.elapsed();
+        }
+        self.paint_held_since = None;
+        self.set_cursor();
+
+        let root_element_id = self.window_state.root_view_id.get_element_id();
+        let event = Event::Window(WindowEvent::UpdatePhase(UpdatePhaseEvent::Complete));
+        GlobalEventCx::new(&mut self.window_state, root_element_id, event).route_window_event();
+        timings
     }
 
     pub(crate) fn capture(&mut self) -> Capture {

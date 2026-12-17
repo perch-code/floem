@@ -222,6 +222,32 @@ impl Renderer {
         }
     }
 
+    #[cfg(all(
+        not(feature = "vello"),
+        not(feature = "skia"),
+        not(target_arch = "wasm32")
+    ))]
+    pub fn new_headless_vger(scale: f64, size: Size, font_embolden: f32) -> Result<Self, String> {
+        use std::sync::OnceLock;
+        static HEADLESS_GPU: OnceLock<Result<GpuResources, String>> = OnceLock::new();
+        let gpu = HEADLESS_GPU
+            .get_or_init(|| {
+                GpuResources::request_headless(wgpu::Features::empty(), None)
+                    .map_err(|e| e.to_string())
+            })
+            .clone()?;
+        let size = Size::new(size.width.max(1.0), size.height.max(1.0));
+        ActiveRenderer::new_headless(
+            gpu,
+            size.width as u32,
+            size.height as u32,
+            scale,
+            font_embolden,
+        )
+        .map(Renderer::Active)
+        .map_err(|e| e.to_string())
+    }
+
     pub fn resize(&mut self, scale: f64, size: Size) {
         let size = Size::new(size.width.max(1.0), size.height.max(1.0));
         match self {

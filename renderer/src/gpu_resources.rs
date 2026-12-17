@@ -109,6 +109,45 @@ impl GpuResources {
         });
         rx
     }
+
+    /// Request headless GPU resources without a window surface (for offscreen rendering and tests).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn request_headless(
+        required_features: wgpu::Features,
+        backends: Option<Backends>,
+    ) -> Result<Self, GpuResourceError> {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends: Backends::from_env().or(backends).unwrap_or(Backends::all()),
+            flags: InstanceFlags::from_env_or_default(),
+            ..Default::default()
+        });
+        futures::executor::block_on(async move {
+            let adapter = instance
+                .request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::HighPerformance,
+                    compatible_surface: None,
+                    force_fallback_adapter: false,
+                })
+                .await
+                .map_err(|_| GpuResourceError::AdapterNotFoundError)?;
+
+            let (device, queue) = adapter
+                .request_device(&wgpu::DeviceDescriptor {
+                    label: None,
+                    required_features,
+                    ..Default::default()
+                })
+                .await
+                .map_err(GpuResourceError::DeviceRequestError)?;
+
+            Ok(Self {
+                adapter,
+                device,
+                queue,
+                instance,
+            })
+        })
+    }
 }
 
 /// Possible errors during GPU resource setup.
