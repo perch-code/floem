@@ -1405,9 +1405,11 @@ pub fn editor_container_view(
             .overflow_y(Overflow::Clip)
     })
     .on_cleanup(move || {
-        // TODO: should we have some way for doc to tell us if we're allowed to cleanup the editor?
-        let editor = editor.get_untracked();
-        editor.cx.get().dispose();
+        // An overlay or a reactive child can dispose its own scope before
+        // the queued view removal runs. That also disposes the editor.
+        if let Some(editor) = editor.try_get_untracked() {
+            editor.cx.get().dispose();
+        }
     })
 }
 
@@ -1656,6 +1658,18 @@ mod tests {
     };
 
     use super::{ScreenLines, ScreenLinesBase};
+
+    #[test]
+    fn remove_editor_after_its_owner_disposed_it() {
+        use crate::headless::{HeadlessHarness, TestRoot};
+
+        let root = TestRoot::new();
+        let owner = floem_reactive::Scope::new();
+        let editor = owner.enter(|| crate::views::text_editor("draft"));
+        let harness = HeadlessHarness::new(root, editor);
+        owner.dispose();
+        drop(harness);
+    }
 
     #[test]
     fn iter_line_info_range() {

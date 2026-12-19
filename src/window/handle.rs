@@ -23,7 +23,7 @@ use winit::window::{
     ImeCapabilities, ImeEnableRequest, ImeHint, ImePurpose, ImeRequest, ImeRequestData,
 };
 
-use floem_reactive::{RwSignal, Scope, SignalGet, SignalUpdate};
+use floem_reactive::{Effect, RwSignal, Scope, SignalGet, SignalUpdate};
 use floem_renderer::Renderer;
 use floem_renderer::gpu_resources::GpuResources;
 use peniko::color::palette;
@@ -1700,10 +1700,19 @@ impl WindowHandle {
         self.window.request_redraw();
     }
 
+    fn dispose_view_tree(&mut self) {
+        // Cleanup callbacks (including the text editor's) still read window
+        // signals. Defer effects from their writes until the closing window's
+        // effects have been disposed, so they can't run against a partial tree.
+        Effect::batch(|| {
+            self.window_state.remove_view(self.id);
+            self.scope.dispose();
+        });
+    }
+
     pub(crate) fn destroy(&mut self) {
         self.event(Event::Window(WindowEvent::Closed));
-        self.scope.dispose();
-        self.window_state.remove_view(self.id);
+        self.dispose_view_tree();
         UPDATE_MESSAGES.with_borrow_mut(|msgs| {
             msgs.remove(&self.id);
         });
@@ -1898,9 +1907,7 @@ impl WindowHandle {
     /// This removes all views from VIEW_STORAGE and disposes the reactive scope,
     /// ensuring proper cleanup for test isolation.
     pub(crate) fn cleanup(&mut self) {
-        // Dispose the reactive scope FIRST to clean up effects.
-        // This stops any reactive effects from running during cleanup.
-        self.scope.dispose();
+        self.dispose_view_tree();
 
         // Clear ALL message queues to prevent stale messages from affecting
         // future windows that might reuse the same ViewId slots.
@@ -1918,9 +1925,6 @@ impl WindowHandle {
         DEFERRED_UPDATE_MESSAGES.with_borrow_mut(|msgs| {
             msgs.clear();
         });
-
-        // Remove all views starting from the root
-        self.window_state.remove_view(self.id);
 
         // Clear all caches that might hold stale ViewId references.
         // This is crucial for test isolation when tests run on the same thread.
@@ -2087,6 +2091,49 @@ mod tests {
         window_handle.destroy();
 
         assert_eq!(closed_count.get(), 1);
+    }
+
+    #[cfg(feature = "editor")]
+    #[test]
+    fn destroy_with_a_text_editor_in_the_window_scope() {
+        let root_id = ViewId::new_root();
+        set_current_view(root_id);
+        let scope = Scope::new();
+        let editor = scope.enter(|| crate::views::text_editor("draft"));
+        let editor_id = editor.id();
+        let mut window = WindowHandle::new_headless(root_id, editor, Size::new(800.0, 600.0), 1.0);
+        // Headless views are built before their window. Give the editor the same
+        // scope lifetime it would have inside a native window's view function.
+        scope.set_parent(window.scope);
+
+        window.destroy();
+
+        assert!(!editor_id.is_valid());
+        assert!(window.size.try_get_untracked().is_none());
+    }
+
+    #[test]
+    fn cleanup_can_read_window_signals_without_rerunning_window_effects() {
+        for close in [WindowHandle::destroy, WindowHandle::cleanup] {
+            let root_id = ViewId::new_root();
+            set_current_view(root_id);
+            let size = Size::new(800.0, 600.0);
+            let mut window = WindowHandle::new_headless(root_id, Empty::new(), size, 1.0);
+            let shared = Scope::new();
+            let saved = shared.create_rw_signal(None);
+            let current = window.size;
+            let view = Empty::new().on_cleanup(move || saved.set(Some(current.get_untracked())));
+            root_id.add_child(view.into_any());
+            window
+                .scope
+                .enter(|| Effect::new(move |_| assert!(saved.get().is_none())));
+
+            close(&mut window);
+
+            assert_eq!(saved.get_untracked(), Some(size));
+            assert!(current.try_get_untracked().is_none());
+            shared.dispose();
+        }
     }
 
     /// A budgeted update that runs out before a new scroll view's deferred
